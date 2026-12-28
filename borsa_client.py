@@ -13,6 +13,7 @@ from typing import List, Dict, Any, Optional
 from providers.kap_provider import KAPProvider
 from providers.yfinance_provider import YahooFinanceProvider
 from providers.borsapy_provider import BorsapyProvider
+from providers.blocking import run_blocking
 # from providers.mynet_provider import MynetProvider # Mynet provider is now fully replaced
 from models import (
     YFinancePeriodEnum,
@@ -513,7 +514,7 @@ class BorsaApiClient:
 
     async def get_teknik_analiz_yfinance(self, ticker_kodu: str) -> Dict[str, Any]:
         """Delegates technical analysis to BorsapyProvider for BIST stocks."""
-        return self.borsapy_provider.get_teknik_analiz(ticker_kodu)
+        return await run_blocking(self.borsapy_provider.get_teknik_analiz, ticker_kodu)
 
     async def get_pivot_points(self, ticker_kodu: str) -> Dict[str, Any]:
         """Delegates pivot points calculation to BorsapyProvider for BIST stocks."""
@@ -521,7 +522,7 @@ class BorsaApiClient:
 
     async def get_sektor_karsilastirmasi_yfinance(self, ticker_listesi: List[str]) -> Dict[str, Any]:
         """Delegates sector analysis to BorsapyProvider for BIST stocks."""
-        return self.borsapy_provider.get_sektor_karsilastirmasi(ticker_listesi)
+        return await run_blocking(self.borsapy_provider.get_sektor_karsilastirmasi, ticker_listesi)
         
     # --- Mynet Provider Methods (Permanently Disabled as per migration to yfinance) ---
     async def get_hisse_detayi(self, ticker_kodu: str) -> Dict[str, Any]:
@@ -645,7 +646,9 @@ class BorsaApiClient:
     async def get_fund_detail(self, fund_code: str, include_price_history: bool = False) -> FonDetayBilgisi:
         """Get detailed information about a specific fund."""
         try:
-            result = self.tefas_provider.get_fund_detail(fund_code, include_price_history)
+            result = await run_blocking(
+                self.tefas_provider.get_fund_detail, fund_code, include_price_history
+            )
             return FonDetayBilgisi(**result)
         except Exception as e:
             logger.exception(f"Error getting fund detail for {fund_code}")
@@ -668,7 +671,9 @@ class BorsaApiClient:
     async def get_fund_performance(self, fund_code: str, start_date: str = None, end_date: str = None) -> FonPerformansSonucu:
         """Get historical performance data for a fund."""
         try:
-            result = self.tefas_provider.get_fund_performance(fund_code, start_date, end_date)
+            result = await run_blocking(
+                self.tefas_provider.get_fund_performance, fund_code, start_date, end_date
+            )
             return FonPerformansSonucu(**result)
         except Exception as e:
             logger.exception(f"Error getting fund performance for {fund_code}")
@@ -684,7 +689,7 @@ class BorsaApiClient:
     async def compare_funds(self, fund_codes: List[str]) -> FonKarsilastirmaSonucu:
         """Compare multiple funds side by side."""
         try:
-            result = self.tefas_provider.compare_funds(fund_codes)
+            result = await run_blocking(self.tefas_provider.compare_funds, fund_codes)
             return FonKarsilastirmaSonucu(**result)
         except Exception as e:
             logger.exception("Error comparing funds")
@@ -1374,7 +1379,9 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
 
     async def get_us_technical_analysis(self, ticker: str) -> Dict[str, Any]:
         """Get US stock technical analysis with indicators."""
-        result = self.yfinance_provider.get_teknik_analiz(ticker, market="US")
+        result = await run_blocking(
+            self.yfinance_provider.get_teknik_analiz, ticker, market="US"
+        )
         if "error" in result:
             return {"error_message": result.get("error"), "ticker": ticker}
 

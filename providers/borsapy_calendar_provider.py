@@ -17,6 +17,8 @@ import borsapy as bp
 import httpx
 from bs4 import BeautifulSoup
 
+from providers.blocking import run_blocking
+
 from models import (
     EkonomikTakvimSonucu, EkonomikOlay, EkonomikOlayDetayi
 )
@@ -259,7 +261,8 @@ class BorsapyCalendarProvider:
             for country_code in countries:
                 try:
                     # Get events from borsapy
-                    df = cal.events(
+                    df = await run_blocking(
+                        cal.events,
                         period=period,
                         country=country_code,
                         importance=importance_filter

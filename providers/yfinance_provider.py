@@ -17,6 +17,7 @@ from models import (
     KazancTarihi, KazancTakvimi, KazancBuyumeVerileri,
     TaramaKriterleri, TaranmisHisse
 )
+from providers.blocking import offloaded
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +106,8 @@ class YahooFinanceProvider:
         # Convert the DataFrame to a list of dictionaries
         return df_reset.to_dict(orient='records')
 
-    async def get_sirket_bilgileri(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_sirket_bilgileri(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches company profile information from Yahoo Finance."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -126,7 +128,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching company info from yfinance for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_bilanco(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_bilanco(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches annual or quarterly balance sheet."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -137,7 +140,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching balance sheet from yfinance for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_kar_zarar(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_kar_zarar(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches annual or quarterly income statement (P/L)."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -148,7 +152,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching income statement from yfinance for {ticker_kodu}")
             return {"error": str(e)}
     
-    async def get_nakit_akisi(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_nakit_akisi(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches annual or quarterly cash flow statement."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -159,7 +164,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching cash flow statement from yfinance for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_finansal_veri(
+    @offloaded
+    def get_finansal_veri(
         self,
         ticker_kodu: str,
         period: YFinancePeriodEnum = None,
@@ -272,7 +278,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching historical data from yfinance for {ticker_kodu}")
             return {"error": str(e)}
     
-    async def get_analist_verileri(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_analist_verileri(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches analyst recommendations, price targets, and recommendation trends."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -359,7 +366,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching analyst data from yfinance for {ticker_kodu}")
             return {"error": str(e)}
     
-    async def get_temettu_ve_aksiyonlar(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_temettu_ve_aksiyonlar(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches dividend history and corporate actions (splits)."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -472,7 +480,8 @@ class YahooFinanceProvider:
                 return value
         return None
 
-    async def get_hizli_bilgi(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_hizli_bilgi(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches fast info - key metrics without heavy data processing."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -537,7 +546,8 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching fast info for {ticker_kodu}")
             return {"error": str(e)}
     
-    async def get_kazanc_takvimi(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_kazanc_takvimi(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches earnings calendar including upcoming and historical earnings dates."""
         try:
             ticker = self._get_ticker(ticker_kodu, market=market)
@@ -1162,7 +1172,8 @@ class YahooFinanceProvider:
             logger.exception("Error in sector analysis")
             return {"error": str(e)}
     
-    async def hisse_tarama(self, kriterler: TaramaKriterleri, sirket_listesi: List[Any]) -> Dict[str, Any]:
+    @offloaded
+    def hisse_tarama(self, kriterler: TaramaKriterleri, sirket_listesi: List[Any]) -> Dict[str, Any]:
         """
         Comprehensive stock screening with flexible criteria.
         
@@ -1521,7 +1532,8 @@ class YahooFinanceProvider:
         )
         return await self.hisse_tarama(kriterler, sirket_listesi)
 
-    async def get_pivot_points(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
+    @offloaded
+    def get_pivot_points(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """
         Calculate pivot points support and resistance levels.
 

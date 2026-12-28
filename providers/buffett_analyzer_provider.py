@@ -16,6 +16,8 @@ All calculations use dynamic parameters from:
 import logging
 from typing import Dict, Any, List, Optional
 
+from providers.blocking import run_blocking
+
 logger = logging.getLogger(__name__)
 
 class BuffettAnalyzerProvider:
@@ -199,7 +201,7 @@ class BuffettAnalyzerProvider:
                         try:
                             import yfinance as yf
                             tnx = yf.Ticker("^TNX")
-                            hist = tnx.history(period="1d")
+                            hist = await run_blocking(tnx.history, period="1d")
                             if not hist.empty:
                                 # ^TNX returns yield as percentage (e.g., 4.5 means 4.5%)
                                 nominal_rate = hist['Close'].iloc[-1] / 100
@@ -628,7 +630,8 @@ class BuffettAnalyzerProvider:
             # Note: We need to get raw info dict, not the Pydantic model
             logger.info(f"Fetching company info for {ticker_kodu}")
             ticker = self.yfinance_provider._get_ticker(ticker_kodu, market=market)
-            company_info = ticker.info
+            # .info is lazy: reading it is the network call.
+            company_info = await run_blocking(lambda: ticker.info)
 
             # STEP 2: Extract required fields from financial statements
             # Get latest quarterly data (most recent column)

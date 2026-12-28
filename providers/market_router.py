@@ -18,6 +18,7 @@ from borsapy.exceptions import DataNotAvailableError
 from models.unified_base import (
     MarketType, StatementType, PeriodType, DataType, RatioSetType, ExchangeType
 )
+from providers.blocking import run_blocking
 from providers.volume_sanitizer import (
     NO_VOLUME_WARNING, sanitize_series_volume, sanitize_volume
 )
@@ -701,7 +702,9 @@ class MarketRouter:
                 # two currencies, one name. `gumus` and `ons` had no historical path
                 # at all because only the other tool applied the mapping.
                 fx = bp.FX(resolve_fx_asset(symbol).provider_symbol)
-                hist = fx.history(period=period or "1mo", start=start_date, end=end_date)
+                hist = await run_blocking(
+                    fx.history, period=period or "1mo", start=start_date, end=end_date
+                )
                 if hist is not None and len(hist) > 0:
                     for idx, row in hist.iterrows():
                         date_str = idx.strftime('%Y-%m-%d') if hasattr(idx, 'strftime') else str(idx)
@@ -3205,7 +3208,7 @@ class MarketRouter:
         for fund_code in fund_codes[:10]:  # Max 10 funds
             try:
                 fund = bp.Fund(fund_code.upper())
-                info = fund.info
+                info = await run_blocking(lambda: fund.info)
 
                 if info:
                     # Calculate weekly return from history if not provided
@@ -3213,7 +3216,7 @@ class MarketRouter:
                     if weekly_return is None:
                         try:
                             week_start = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
-                            hist = fund.history(start=week_start)
+                            hist = await run_blocking(fund.history, start=week_start)
                             if hist is not None and len(hist) >= 2:
                                 first_price = hist['Price'].iloc[0]
                                 last_price = hist['Price'].iloc[-1]
@@ -3225,7 +3228,9 @@ class MarketRouter:
                     custom_return = None
                     if start_date:
                         try:
-                            hist = fund.history(start=start_date, end=end_date)
+                            hist = await run_blocking(
+                                fund.history, start=start_date, end=end_date
+                            )
                             if hist is not None and len(hist) >= 2:
                                 first_price = hist['Price'].iloc[0]
                                 last_price = hist['Price'].iloc[-1]

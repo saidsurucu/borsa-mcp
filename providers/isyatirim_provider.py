@@ -10,6 +10,8 @@ import time
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
+from providers.blocking import offloaded
+
 logger = logging.getLogger(__name__)
 
 
@@ -707,7 +709,8 @@ class IsYatirimProvider:
 
     # ========== FINANCIAL RATIOS (from borsapy) ==========
 
-    async def get_finansal_oranlar(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_finansal_oranlar(self, ticker_kodu: str) -> Dict[str, Any]:
         """
         Get pre-calculated financial ratios from borsapy (TradingView/İş Yatırım data).
 

@@ -17,9 +17,12 @@ from models import (
     Temettu, HisseBolunmesi, KurumsalAksiyon, HizliBilgi,
     KazancTarihi, KazancTakvimi, KazancBuyumeVerileri
 )
+from providers.blocking import offloaded, run_blocking, serialize_kap_member_lookup
 from providers.volume_sanitizer import sanitize_volume
 
 logger = logging.getLogger(__name__)
+
+serialize_kap_member_lookup()
 
 # borsapy takes yfinance-style periods natively. It does NOT reject unknown
 # values -- it silently falls back to a ~30-bar default -- so anything not in
@@ -96,7 +99,8 @@ class BorsapyProvider:
     # COMPANY INFO METHODS
     # =========================================================================
 
-    async def get_sirket_bilgileri(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_sirket_bilgileri(self, ticker_kodu: str) -> Dict[str, Any]:
         """Fetches company profile information from borsapy."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -172,7 +176,8 @@ class BorsapyProvider:
             return_on_equity=info.get('returnOnEquity') or info.get('roe'),
         )
 
-    async def get_hizli_bilgi(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_hizli_bilgi(self, ticker_kodu: str) -> Dict[str, Any]:
         """Fetches fast info (quick metrics) from borsapy."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -213,7 +218,8 @@ class BorsapyProvider:
                     time.sleep(self._HISTORY_BACKOFF_SECONDS * attempt)
         raise last_error
 
-    async def get_finansal_veri(
+    @offloaded
+    def get_finansal_veri(
         self,
         ticker_kodu: str,
         period: YFinancePeriodEnum = None,
@@ -344,7 +350,8 @@ class BorsapyProvider:
                 logger.debug(f"{ticker_kodu} failed with XI_29, trying UFRS")
                 continue
 
-    async def get_bilanco(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
+    @offloaded
+    def get_bilanco(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
         """Fetches balance sheet from borsapy. Tries XI_29 then UFRS for banks."""
         try:
             data = self._get_financial_data(ticker_kodu, period_type, 'balance_sheet', last_n)
@@ -354,7 +361,8 @@ class BorsapyProvider:
             logger.exception(f"Error fetching balance sheet from borsapy for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_kar_zarar(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
+    @offloaded
+    def get_kar_zarar(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
         """Fetches income statement from borsapy. Tries XI_29 then UFRS for banks."""
         try:
             data = self._get_financial_data(ticker_kodu, period_type, 'income_stmt', last_n)
@@ -364,7 +372,8 @@ class BorsapyProvider:
             logger.exception(f"Error fetching income statement from borsapy for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_nakit_akisi(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
+    @offloaded
+    def get_nakit_akisi(self, ticker_kodu: str, period_type: str, last_n: Optional[int] = None) -> Dict[str, Any]:
         """Fetches cash flow statement from borsapy. Tries XI_29 then UFRS for banks."""
         try:
             data = self._get_financial_data(ticker_kodu, period_type, 'cashflow', last_n)
@@ -378,7 +387,8 @@ class BorsapyProvider:
     # ANALYST DATA METHODS
     # =========================================================================
 
-    async def get_analist_verileri(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_analist_verileri(self, ticker_kodu: str) -> Dict[str, Any]:
         """Fetches analyst recommendations and price targets from borsapy."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -429,7 +439,8 @@ class BorsapyProvider:
     # DIVIDEND & CORPORATE ACTIONS METHODS
     # =========================================================================
 
-    async def get_temettu_ve_aksiyonlar(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_temettu_ve_aksiyonlar(self, ticker_kodu: str) -> Dict[str, Any]:
         """Fetches dividends and corporate actions from borsapy."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -548,7 +559,8 @@ class BorsapyProvider:
     # EARNINGS CALENDAR METHODS
     # =========================================================================
 
-    async def get_kazanc_takvimi(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_kazanc_takvimi(self, ticker_kodu: str) -> Dict[str, Any]:
         """Fetches earnings calendar from borsapy."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -717,7 +729,8 @@ class BorsapyProvider:
             logger.exception(f"Error performing technical analysis for {ticker_kodu}")
             return {"error": str(e)}
 
-    async def get_pivot_points(self, ticker_kodu: str) -> Dict[str, Any]:
+    @offloaded
+    def get_pivot_points(self, ticker_kodu: str) -> Dict[str, Any]:
         """Calculates daily pivot points using borsapy historical data."""
         try:
             ticker = self._get_ticker(ticker_kodu)
@@ -910,14 +923,18 @@ class BorsapyProvider:
             successful = []
             failed = []
 
-            for symbol in tickers.symbols:
-                try:
-                    ticker = tickers.tickers[symbol]
-                    data.append({"hizli_bilgi": self._build_hizli_bilgi(symbol, ticker)})
-                    successful.append(symbol)
-                except Exception as e:
+            results = await asyncio.gather(
+                *(run_blocking(self._build_hizli_bilgi, symbol, tickers.tickers[symbol])
+                  for symbol in tickers.symbols),
+                return_exceptions=True
+            )
+            for symbol, result in zip(tickers.symbols, results):
+                if isinstance(result, Exception):
                     failed.append(symbol)
-                    warnings.append(f"{symbol}: {str(e)}")
+                    warnings.append(f"{symbol}: {str(result)}")
+                else:
+                    data.append({"hizli_bilgi": result})
+                    successful.append(symbol)
 
             return {
                 "tickers": ticker_kodlari,
@@ -1134,7 +1151,8 @@ class BorsapyProvider:
         "classification": ["sector", "index", "recommendation"]
     }
 
-    async def screen_stocks(
+    @offloaded
+    def screen_stocks(
         self,
         preset: Optional[str] = None,
         custom_filters: Optional[Dict[str, Any]] = None,
@@ -1215,9 +1233,7 @@ class BorsapyProvider:
             # Limit validation
             limit = min(limit, 250)
 
-            # Run screening in executor (borsapy Screener.run() is synchronous)
-            loop = asyncio.get_event_loop()
-            data = await loop.run_in_executor(None, screener.run)
+            data = screener.run()
 
             # Process results
             total_results = len(data) if data is not None and not data.empty else 0
