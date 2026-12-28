@@ -934,11 +934,10 @@ class MarketRouter:
                         "sma_20": ma.get("sma_20"),
                         "sma_50": ma.get("sma_50"),
                         "sma_200": ma.get("sma_200"),
-                        "ema_5": ma.get("ema_5"),
-                        "ema_10": ma.get("ema_10"),
-                        "ema_20": ma.get("ema_20") or ma.get("ema_12"),
-                        "ema_50": ma.get("ema_50") or ma.get("ema_26"),
-                        "ema_200": ma.get("ema_200")
+                        # Reported under their own periods: EMA 12 and 26 used to be
+                        # relabelled ema_20 and ema_50, which are different numbers.
+                        "ema_12": ma.get("ema_12"),
+                        "ema_26": ma.get("ema_26")
                     }
                 if result.get("trend_analizi"):
                     t = result["trend_analizi"]

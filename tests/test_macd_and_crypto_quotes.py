@@ -1,8 +1,9 @@
-"""Three answers that looked healthy and were wrong (found live, 2026-12-29).
+"""Four answers that looked healthy and were wrong (found live, 2026-12-29).
 
 1. US MACD: the signal line was the EMA of a one-element series, i.e. the MACD itself.
 2. A list mixing BtcTurk and Coinbase pairs was sent whole to the first pair's exchange.
 3. Coinbase quotes carried bid 0 and ask 0, although the endpoint returns both.
+4. BIST EMA 12 and EMA 26 were reported as ema_20 and ema_50.
 """
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -104,3 +105,15 @@ async def test_coinbase_ticker_carries_the_best_bid_and_ask(best_bid, best_ask, 
     ticker = (await provider.get_ticker("BTC-USD")).ticker_data[0]
     assert (ticker.bid, ticker.ask) == expected
     assert ticker.price == 48470.16
+
+
+# --- 4. BIST EMA labels ------------------------------------------------------
+
+async def test_bist_emas_keep_their_own_period(router):
+    router._client = SimpleNamespace(get_teknik_analiz_yfinance=AsyncMock(return_value={
+        "teknik_indiktorler": {"rsi_14": 66.5},
+        "hareketli_ortalamalar": {"sma_20": 327.0, "ema_12": 333.0, "ema_26": 325.4},
+    }))
+    result = await router.get_technical_analysis("THYAO", MarketType.BIST)
+    averages = {k: v for k, v in result["moving_averages"].items() if v is not None}
+    assert averages == {"sma_20": 327.0, "ema_12": 333.0, "ema_26": 325.4}
