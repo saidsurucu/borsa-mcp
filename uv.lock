@@ -128,7 +128,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
-    { name = "borsapy", specifier = ">=0.12.0" },
+    { name = "borsapy", specifier = ">=0.13.0" },
     { name = "fastmcp", specifier = ">=4.2.11" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "lxml", specifier = ">=6.2.1" },
@@ -147,7 +147,7 @@ dev = [{ name = "pytest-asyncio", specifier = ">=1.4.0" }]
 
 [[package]]
 name = "borsapy"
-version = "0.12.0"
+version = "0.13.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -161,11 +161,11 @@ dependencies = [
     { name = "rich" },
     { name = "typer" },
     { name = "urllib3" },
-    { name = "websocket-client" },
+    { name = "yfinance" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/7a/b86532959a2c3492f5943faa0eaca761ce6d3cf1fa5d492a21c64b2f9bc5/borsapy-0.12.0.tar.gz", hash = "sha256:96bc09f39e17cadb2235bfc422ea52dfb51ea967df06d793f81a7507d1259621", size = 3303525, upload-time = "2026-12-28T21:27:44.193Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/69/73c91907a781e669fa974ea5bdf31240cd8d7622fdbc434c7050ef4032df/borsapy-0.13.0.tar.gz", hash = "sha256:d176480104dcc64c2cc999d3aa643c7946cec7e2c3535a77a76ecf7d05d6f5b4", size = 3124183, upload-time = "2026-12-28T22:17:07.633Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6d/d7/8d1055c0c03199daa3e7cbb4189f6bf4eb0f9113a7df370711ab0cd78913/borsapy-0.12.0-py3-none-any.whl", hash = "sha256:944db6a027082253b7c8671e212252aca2e593c75a788dc3fad9950534910512", size = 320297, upload-time = "2026-12-28T21:27:42.823Z" },
+    { url = "https://files.pythonhosted.org/packages/21/11/e5235721d24903a23fc6d473d87430ac691fa38505c04757d12793bff718/borsapy-0.13.0-py3-none-any.whl", hash = "sha256:04657416cc3ae2b40360fbc48b330cafe54402f6112cb8b72b7c79ba848079b4", size = 274764, upload-time = "2026-12-28T22:17:06.299Z" },
 ]
 
 [[package]]
@@ -2908,15 +2908,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/92/cc/a3c3f557992a20a5bb24607f0da44d39cf6d6ba3f8f6ed7cb31f6c73371a/watchfiles-1.3.0-pp311-pypy311_pp73-macosx_11_0_arm64.whl", hash = "sha256:6398d250994baff581147ccba846223076fe6492ca93c0d1b3588fcf5355eb5c", size = 394852, upload-time = "2026-09-21T09:08:51.412Z" },
     { url = "https://files.pythonhosted.org/packages/55/65/d45763a5e1108a65af85a217af2930ebf1081c73fd8169d3f75e586992bb/watchfiles-1.3.0-pp311-pypy311_pp73-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:591de392458bca26f6130fea4e667c06b657e873ad334ea06fad5a79f5086cef", size = 451789, upload-time = "2026-09-21T09:08:53.144Z" },
     { url = "https://files.pythonhosted.org/packages/02/96/165c6e540bf765ca1115062017adf861d0816525f02464ba71313fe7cf92/watchfiles-1.3.0-pp311-pypy311_pp73-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:5ec46a1ff4c1d81405a5fc645abdbff5e4e9388f7c9a6cdb392316a7c29b884f", size = 456919, upload-time = "2026-09-21T09:08:54.372Z" },
-]
-
-[[package]]
-name = "websocket-client"
-version = "1.9.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d8/cb/a5abcc2891249f393827c650c6296660ce40374ac22d99ab9aea41f9d2a2/websocket_client-1.9.2.tar.gz", hash = "sha256:0fcb57545848be86992e128218fd96dd87a6769ffdb1a968dff79632b85604d0", size = 84110, upload-time = "2026-08-31T14:08:40.964Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d5/d2/cc4dc1271e464942db7ee278baae2daa99ee77cb2af744025c04da585a3e/websocket_client-1.9.2-py3-none-any.whl", hash = "sha256:e1a673830a9c7bfa47b1cd3d5e4178f4c9651d80a4eab02c9c23a1c3ec6250ce", size = 95786, upload-time = "2026-08-31T14:08:39.899Z" },
 ]
 
 [[package]]
