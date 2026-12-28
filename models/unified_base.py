@@ -169,37 +169,6 @@ class SecurityType(str, Enum):
     FUTURE = "future"
 
 
-class ScanPresetType(str, Enum):
-    """BIST technical scanner preset strategies."""
-    # Reversal
-    OVERSOLD = "oversold"
-    OVERSOLD_MODERATE = "oversold_moderate"
-    OVERBOUGHT = "overbought"
-    OVERSOLD_HIGH_VOLUME = "oversold_high_volume"
-    BB_OVERBOUGHT_SELL = "bb_overbought_sell"
-    BB_OVERSOLD_BUY = "bb_oversold_buy"
-    # Momentum
-    BULLISH_MOMENTUM = "bullish_momentum"
-    BEARISH_MOMENTUM = "bearish_momentum"
-    BIG_GAINERS = "big_gainers"
-    BIG_LOSERS = "big_losers"
-    MOMENTUM_BREAKOUT = "momentum_breakout"
-    MA_SQUEEZE_MOMENTUM = "ma_squeeze_momentum"
-    # Trend
-    MACD_POSITIVE = "macd_positive"
-    MACD_NEGATIVE = "macd_negative"
-    # Supertrend
-    SUPERTREND_BULLISH = "supertrend_bullish"
-    SUPERTREND_BEARISH = "supertrend_bearish"
-    SUPERTREND_BULLISH_OVERSOLD = "supertrend_bullish_oversold"
-    # Tilson T3
-    T3_BULLISH = "t3_bullish"
-    T3_BEARISH = "t3_bearish"
-    T3_BULLISH_MOMENTUM = "t3_bullish_momentum"
-    # Volume
-    HIGH_VOLUME = "high_volume"
-
-
 class TimeframeType(str, Enum):
     """Technical analysis timeframes."""
     M1 = "1m"       # 1 minute
@@ -679,33 +648,6 @@ class ScreenerResult(BaseModel):
     total_count: int = 0
 
 
-# --- Scanner Result ---
-
-class ScannedStock(BaseModel):
-    """Stock from technical scanner."""
-    symbol: str
-    name: Optional[str] = None
-    close: Optional[float] = None
-    change: Optional[float] = None
-    volume: Optional[int] = None
-    rsi: Optional[float] = None
-    macd: Optional[float] = None
-    supertrend_direction: Optional[int] = None  # 1=bullish, -1=bearish
-    t3: Optional[float] = None
-    additional_indicators: Dict[str, Any] = Field(default_factory=dict)
-
-
-class ScannerResult(BaseModel):
-    """Result of technical stock scanning."""
-    metadata: UnifiedMetadata
-    index: str
-    condition: Optional[str] = None
-    preset: Optional[str] = None
-    timeframe: str
-    stocks: List[ScannedStock] = Field(default_factory=list)
-    total_count: int = 0
-
-
 # --- Crypto Market Result ---
 
 class CryptoTicker(BaseModel):
@@ -1033,27 +975,6 @@ class ScreenerHelpResult(BaseModel):
     example_queries: List[str] = Field(default_factory=list)
 
 
-# --- Scanner Help Result ---
-
-class IndicatorInfo(BaseModel):
-    """Technical indicator information."""
-    name: str
-    description: str
-    range: Optional[str] = None
-    example: Optional[str] = None
-
-
-class ScannerHelpResult(BaseModel):
-    """Result of scanner help query."""
-    metadata: UnifiedMetadata
-    available_indicators: List[IndicatorInfo] = Field(default_factory=list)
-    available_operators: List[str] = Field(default_factory=list)
-    available_presets: List[PresetInfo] = Field(default_factory=list)
-    available_indices: List[str] = Field(default_factory=list)
-    available_timeframes: List[str] = Field(default_factory=list)
-    example_conditions: List[str] = Field(default_factory=list)
-
-
 # --- Regulations Result ---
 
 class RegulationItem(BaseModel):
@@ -1076,7 +997,7 @@ __all__ = [
     # Enums
     "MarketType", "StatementType", "PeriodType", "HistoricalPeriod",
     "DataType", "RatioSetType", "ExchangeType", "ScreenPresetType",
-    "SecurityType", "ScanPresetType", "TimeframeType",
+    "SecurityType", "TimeframeType",
     # Base models
     "UnifiedMetadata", "UnifiedResult", "MultiResult",
     # Symbol search
@@ -1114,14 +1035,10 @@ __all__ = [
     "InflationData", "InflationCalculation", "MacroDataResult",
     # Screener help
     "PresetInfo", "FilterInfo", "ScreenerHelpResult",
-    # Scanner help
-    "IndicatorInfo", "ScannerHelpResult",
     # Regulations
     "RegulationItem", "RegulationsResult",
     # Screener
     "ScreenedStock", "ScreenerResult",
-    # Scanner
-    "ScannedStock", "ScannerResult",
     # Crypto
     "CryptoTicker", "CryptoOrderbookLevel", "CryptoOrderbook",
     "CryptoTrade", "CryptoMarketResult",

@@ -64,7 +64,7 @@ app = FastMCP(
     name="BorsaMCP",
     instructions="""Unified MCP server for BIST (Istanbul Stock Exchange), US stocks,
     cryptocurrencies, mutual funds, FX, and economic data.
-    Provides 28 consolidated tools covering stocks, crypto, funds, FX, macro data, and TCMB EVDS."""
+    Provides 22 consolidated tools covering stocks, crypto, funds, FX, macro data, and TCMB EVDS."""
 )
 
 # --- Literal Types for Clean Schema ---
@@ -88,14 +88,6 @@ RatioSetLiteral = Literal["valuation", "buffett", "core_health", "advanced", "co
 ExchangeLiteral = Literal["btcturk", "coinbase"]
 TimeframeLiteral = Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1W"]
 SecurityTypeLiteral = Literal["equity", "etf", "mutualfund", "index", "future"]
-ScanPresetLiteral = Literal[
-    "oversold", "oversold_moderate", "overbought", "overbought_warning", "oversold_high_volume",
-    "bb_overbought_sell", "bb_oversold_buy", "bullish_momentum", "bearish_momentum",
-    "big_gainers", "big_losers", "momentum_breakout", "ma_squeeze_momentum",
-    "macd_positive", "macd_negative", "supertrend_bullish", "supertrend_bearish",
-    "supertrend_bullish_oversold", "t3_bullish", "t3_bearish", "t3_bullish_momentum",
-    "high_volume"
-]
 ScreenPresetLiteral = Literal[
     "value_stocks", "growth_stocks", "dividend_stocks", "large_cap", "mid_cap",
     "small_cap", "high_volume", "momentum", "undervalued", "low_pe",
@@ -104,10 +96,6 @@ ScreenPresetLiteral = Literal[
     "most_active",
     "large_etfs", "top_performing_etfs", "low_expense_etfs",
     "large_mutual_funds", "top_performing_funds"
-]
-IndexLiteral = Literal[
-    "XU030", "XU100", "XBANK", "XUSIN", "XUMAL", "XUHIZ", "XUTEK",
-    "XHOLD", "XGIDA", "XELKT", "XILTM", "XK100", "XK050", "XK030"
 ]
 CalendarCountryLiteral = Literal["TR", "US", "EU", "DE", "GB", "JP", "CN"]
 # Only TR is served: the handler always calls BorsapyBondProvider, which is
@@ -864,7 +852,7 @@ async def get_news(
 
 
 # =============================================================================
-# SCREENER & SCANNER TOOLS (3 tools)
+# SCREENER TOOLS
 # =============================================================================
 
 @app.tool(
@@ -947,87 +935,6 @@ async def screen_securities(
     except Exception as e:
         logger.exception("Error in screen_securities")
         raise classify_tool_error(e, "Screening") from e
-
-
-@app.tool(
-    name="scan_stocks",
-    title="Technical Stock Scanner",
-    description="Scan BIST stocks by technical indicators (RSI, MACD, Supertrend, T3). Use preset or custom condition.",
-    tags={"stocks", "scanner", "technical"},
-    output_schema=None,
-    annotations={"readOnlyHint": True, "openWorldHint": True}
-)
-async def scan_stocks(
-    index: Annotated[Optional[IndexLiteral], Field(
-        description="BIST index to scan. Required unless help=True.",
-        default=None,
-        examples=["XU030", "XU100", "XBANK"]
-    )] = None,
-    condition: Annotated[Optional[str], Field(
-        description="Custom: 'RSI < 30', 'supertrend_direction == 1'",
-        default=None
-    )] = None,
-    preset: Annotated[Optional[ScanPresetLiteral], Field(
-        description="Preset: oversold, bullish_momentum, supertrend_bullish, t3_bullish, high_volume",
-        default=None
-    )] = None,
-    timeframe: Annotated[Literal["1d", "1h", "4h", "1W"], Field(
-        description="Timeframe: 1d, 1h, 4h, 1W",
-        default="1d"
-    )] = "1d",
-    help: Annotated[bool, Field(
-        description="Return the available indicators, operators and presets instead of running a scan.",
-        default=False
-    )] = False
-) -> str:
-    """
-    Scan BIST stocks by technical conditions using TradingView data.
-
-    Presets (22):
-    - Reversal: oversold, oversold_moderate, overbought, oversold_high_volume
-    - Momentum: bullish_momentum, bearish_momentum, big_gainers, big_losers
-    - Trend: macd_positive, macd_negative
-    - Supertrend: supertrend_bullish, supertrend_bearish
-    - T3: t3_bullish, t3_bearish, t3_bullish_momentum
-    - Volume: high_volume
-
-    Custom conditions use operators: >, <, >=, <=, ==, and, or
-    Indicators: RSI, macd, volume, change, close, sma_50, ema_20, supertrend_direction, t3
-
-    Examples:
-    - scan_stocks("XU030", preset="oversold")
-    - scan_stocks("XU100", condition="RSI < 30 and volume > 10000000")
-    - scan_stocks(help=True)
-    """
-    if help:
-        if condition or preset:
-            raise ValueError(
-                "help=True cannot be combined with condition or preset. Ask for the "
-                "documentation, or run a scan — not both."
-            )
-        logger.info("scan_stocks: help")
-        try:
-            return shape(await market_router.get_scanner_help())
-        except Exception as e:
-            logger.exception("Error in scan_stocks help")
-            raise classify_tool_error(e, "Scanner help fetch") from e
-
-    if not index:
-        raise ValueError(
-            "index is required to run a scan (e.g. XU030, XU100, XBANK). "
-            "Pass help=True to see the available indicators and presets."
-        )
-
-    logger.info(f"scan_stocks: index='{index}', preset='{preset}'")
-    try:
-        if not condition and not preset:
-            preset = "oversold"  # Default preset
-        return shape(await market_router.scan_stocks(
-            index, MarketType.BIST, condition, preset, timeframe
-        ))
-    except Exception as e:
-        logger.exception("Error in scan_stocks")
-        raise classify_tool_error(e, "Scanning") from e
 
 
 @app.tool(

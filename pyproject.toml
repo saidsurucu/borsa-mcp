@@ -5,26 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "borsa-mcp"
 version = "1.0.0"
-description = "Unified MCP Server for BIST, US stocks, crypto, funds, and FX data. 23 consolidated tools with cross-market return comparison."
+description = "Unified MCP Server for BIST, US stocks, crypto, funds, and FX data. 22 consolidated tools with cross-market return comparison."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp>=4.0.3",
-    "pydantic>=2.7.0",
-    "httpx>=0.27.0",
-    "pdfplumber>=0.11.0",
-    "beautifulsoup4>=4.12.3",
-    "lxml>=5.2.0",
+    "fastmcp>=4.2.11",
+    "pydantic>=2.14.4",
+    "httpx>=0.29.0",
+    "pdfplumber>=0.11.11",
+    "beautifulsoup4>=4.15.0",
+    "lxml>=6.2.1",
     # 1.5.x is required: FastInfo's mapping keys are camelCase (lastPrice, marketCap),
     # so the snake_case .get('last_price') the provider used returned None for every
     # price field — silently, because strip_nulls then removed them.
-    "yfinance>=1.5.1",
-    "pandas>=2.0.0",
-    "markitdown>=0.1.1",
+    "yfinance>=1.9.0",
+    "pandas>=3.1.2",
+    "markitdown>=0.1.10",
     "openpyxl>=3.1.5",
-    "requests>=2.31.0",
-    "borsapy>=0.11.0",
-    "yfscreen>=0.1.1",
+    "requests>=2.34.2",
+    "borsapy>=0.12.0",
+    "yfscreen>=0.1.2",
 ]
 
 [project.scripts]
