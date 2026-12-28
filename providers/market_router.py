@@ -922,9 +922,9 @@ class MarketRouter:
                         "macd": ind.get("macd"),
                         "macd_signal": ind.get("macd_signal"),
                         "macd_histogram": ind.get("macd_histogram"),
-                        "bb_upper": ind.get("bb_upper"),
-                        "bb_middle": ind.get("bb_middle"),
-                        "bb_lower": ind.get("bb_lower")
+                        "bb_upper": ind.get("bollinger_upper"),
+                        "bb_middle": ind.get("bollinger_middle"),
+                        "bb_lower": ind.get("bollinger_lower")
                     }
                 if result.get("hareketli_ortalamalar"):
                     ma = result["hareketli_ortalamalar"]
@@ -971,9 +971,9 @@ class MarketRouter:
                     "macd": ind.get("macd"),
                     "macd_signal": ind.get("macd_signal"),
                     "macd_histogram": ind.get("macd_histogram"),
-                    "bb_upper": ind.get("bb_upper"),
-                    "bb_middle": ind.get("bb_middle"),
-                    "bb_lower": ind.get("bb_lower")
+                    "bb_upper": ind.get("bollinger_upper"),
+                    "bb_middle": ind.get("bollinger_middle"),
+                    "bb_lower": ind.get("bollinger_lower")
                 }
                 if result.get("trend"):
                     t = result["trend"]

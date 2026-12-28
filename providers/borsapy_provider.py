@@ -709,9 +709,9 @@ class BorsapyProvider:
                     "macd": macd,
                     "macd_signal": macd_signal,
                     "macd_histogram": macd_histogram,
-                    "bollinger_ust": bollinger_ust,
-                    "bollinger_orta": bollinger_orta,
-                    "bollinger_alt": bollinger_alt
+                    "bollinger_upper": bollinger_ust,
+                    "bollinger_middle": bollinger_orta,
+                    "bollinger_lower": bollinger_alt
                 },
                 "hareketli_ortalamalar": {
                     "sma_20": sma_20,

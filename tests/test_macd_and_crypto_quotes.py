@@ -1,9 +1,10 @@
-"""Four answers that looked healthy and were wrong (found live, 2026-12-29).
+"""Five answers that looked healthy and were wrong (found live, 2026-12-29).
 
 1. US MACD: the signal line was the EMA of a one-element series, i.e. the MACD itself.
 2. A list mixing BtcTurk and Coinbase pairs was sent whole to the first pair's exchange.
 3. Coinbase quotes carried bid 0 and ask 0, although the endpoint returns both.
 4. BIST EMA 12 and EMA 26 were reported as ema_20 and ema_50.
+5. Bollinger Bands were computed and then lost (BIST, US, Coinbase).
 """
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -117,3 +118,42 @@ async def test_bist_emas_keep_their_own_period(router):
     result = await router.get_technical_analysis("THYAO", MarketType.BIST)
     averages = {k: v for k, v in result["moving_averages"].items() if v is not None}
     assert averages == {"sma_20": 327.0, "ema_12": 333.0, "ema_26": 325.4}
+
+
+# --- 5. Bollinger Bands ------------------------------------------------------
+# Every provider computed the bands; three of four then handed them over under a name
+# the next layer did not read, so they vanished without an error.
+
+CLOSE = pd.Series(100 + 10 * np.sin(np.arange(120) / 8) + np.arange(120) * 0.1,
+                  index=pd.date_range("2026-01-01", periods=120))
+HIST = pd.DataFrame({"Open": CLOSE, "High": CLOSE + 1, "Low": CLOSE - 1,
+                     "Close": CLOSE, "Volume": 1000.0})
+
+
+def _serve_history(router, market):
+    """Replace only the network call, so the real provider -> client -> router path runs."""
+    client = router._client
+    if market is MarketType.BIST:
+        return patch("providers.borsapy_provider.bp.Ticker",
+                     return_value=SimpleNamespace(history=lambda **_: HIST, info={}))
+    if market is MarketType.US:
+        ticker = SimpleNamespace(ticker="AAPL", history=lambda **_: HIST, info={},
+                                 recommendations=None)
+        return patch.object(client.yfinance_provider, "_get_ticker", return_value=ticker)
+    candles = [SimpleNamespace(start=ts.to_pydatetime(), open=c, high=c + 1, low=c - 1,
+                               close=c, volume=1000.0) for ts, c in CLOSE.items()]
+    return patch.object(client.coinbase_provider, "get_ohlc",
+                        AsyncMock(return_value=SimpleNamespace(
+                            candles=candles, error_message=None)))
+
+
+@pytest.mark.parametrize("symbol,market", [
+    ("THYAO", MarketType.BIST), ("AAPL", MarketType.US), ("BTC-USD", MarketType.CRYPTO_GLOBAL),
+])
+async def test_bollinger_bands_reach_the_caller(router, symbol, market):
+    with _serve_history(router, market):
+        ind = (await router.get_technical_analysis(symbol, market))["indicators"]
+    middle, std = CLOSE.iloc[-20:].mean(), CLOSE.iloc[-20:].std()
+    assert ind["bb_middle"] == pytest.approx(middle)
+    assert ind["bb_upper"] == pytest.approx(middle + 2 * std)
+    assert ind["bb_lower"] == pytest.approx(middle - 2 * std)

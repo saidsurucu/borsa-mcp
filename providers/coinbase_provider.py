@@ -538,9 +538,9 @@ class CoinbaseProvider:
                 macd=float(latest['macd']) if pd.notna(latest['macd']) else None,
                 macd_signal=float(latest['macd_signal']) if pd.notna(latest['macd_signal']) else None,
                 macd_histogram=float(latest['macd_histogram']) if pd.notna(latest['macd_histogram']) else None,
-                bollinger_ust=float(latest['bb_upper']) if pd.notna(latest['bb_upper']) else None,
-                bollinger_orta=float(latest['bb_middle']) if pd.notna(latest['bb_middle']) else None,
-                bollinger_alt=float(latest['bb_lower']) if pd.notna(latest['bb_lower']) else None
+                bollinger_upper=float(latest['bb_upper']) if pd.notna(latest['bb_upper']) else None,
+                bollinger_middle=float(latest['bb_middle']) if pd.notna(latest['bb_middle']) else None,
+                bollinger_lower=float(latest['bb_lower']) if pd.notna(latest['bb_lower']) else None
             )
             
             # Volume Analysis

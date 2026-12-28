@@ -1395,9 +1395,9 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             "sma_200": hareketli.get("sma_200"),
             "ema_12": hareketli.get("ema_12"),
             "ema_26": hareketli.get("ema_26"),
-            "bollinger_upper": teknik.get("bollinger_ust"),
-            "bollinger_middle": teknik.get("bollinger_orta"),
-            "bollinger_lower": teknik.get("bollinger_alt"),
+            "bollinger_upper": teknik.get("bollinger_upper"),
+            "bollinger_middle": teknik.get("bollinger_middle"),
+            "bollinger_lower": teknik.get("bollinger_lower"),
         }
 
         # Determine overall trend from Turkish trend analysis
