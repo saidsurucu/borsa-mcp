@@ -69,11 +69,23 @@ def resolve_market(market: str, symbol: Any = None, exchange: Optional[str] = No
 
     market="crypto" resolves to the exchange that actually serves the pair. The legacy
     crypto_tr / crypto_global values are still accepted and pass straight through.
+
+    A list whose pairs trade on different exchanges stays MarketType.CRYPTO: there is no
+    single exchange to name, so the router resolves each pair on its own. The same goes
+    for a list holding an unrecognizable pair, so that pair fails without the others.
     """
     mt = MarketType(market)
     if mt is MarketType.CRYPTO:
-        first = symbol[0] if isinstance(symbol, list) and symbol else symbol
-        return resolve_crypto_market(first, exchange)
+        pairs = symbol if isinstance(symbol, list) and symbol else [symbol]
+        resolved, unknown = set(), []
+        for pair in pairs:
+            try:
+                resolved.add(resolve_crypto_market(pair, exchange))
+            except ValueError as e:
+                unknown.append(e)
+        if not resolved:
+            raise unknown[0]
+        return resolved.pop() if len(resolved) == 1 and not unknown else mt
     return mt
 
 
