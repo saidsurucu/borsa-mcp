@@ -16,7 +16,8 @@ import logging
 from borsapy.exceptions import DataNotAvailableError
 
 from models.unified_base import (
-    MarketType, StatementType, PeriodType, DataType, RatioSetType, ExchangeType
+    MarketType, StatementType, PeriodType, DataType, RatioSetType, ExchangeType,
+    resolve_market,
 )
 from providers.blocking import run_blocking
 from providers.volume_sanitizer import (
@@ -933,11 +934,10 @@ class MarketRouter:
                         "sma_20": ma.get("sma_20"),
                         "sma_50": ma.get("sma_50"),
                         "sma_200": ma.get("sma_200"),
-                        "ema_5": ma.get("ema_5"),
-                        "ema_10": ma.get("ema_10"),
-                        "ema_20": ma.get("ema_20") or ma.get("ema_12"),
-                        "ema_50": ma.get("ema_50") or ma.get("ema_26"),
-                        "ema_200": ma.get("ema_200")
+                        # Reported under their own periods: EMA 12 and 26 used to be
+                        # relabelled ema_20 and ema_50, which are different numbers.
+                        "ema_12": ma.get("ema_12"),
+                        "ema_26": ma.get("ema_26")
                     }
                 if result.get("trend_analizi"):
                     t = result["trend_analizi"]
@@ -2354,7 +2354,7 @@ class MarketRouter:
     ) -> Dict[str, Any]:
         """Several symbols' indicators in parallel."""
         async def one(s):
-            raw = await self.get_technical_analysis(s, market, timeframe)
+            raw = await self.get_technical_analysis(s, resolve_market(market, s), timeframe)
             raw.pop("metadata", None)
             return raw
 
@@ -2408,7 +2408,7 @@ class MarketRouter:
         self, symbol, market, period, start_date, end_date, adjust
     ) -> Dict[str, Any]:
         raw = await self.get_historical_data(
-            symbol, market, period, start_date, end_date, adjust=adjust
+            symbol, resolve_market(market, symbol), period, start_date, end_date, adjust=adjust
         )
         raw.pop("metadata", None)
         return raw
@@ -2436,12 +2436,12 @@ class MarketRouter:
         if market == MarketType.FX:
             return await self.get_fx_data(symbols=symbols, historical=False)
 
-        if market in (MarketType.CRYPTO_TR, MarketType.CRYPTO_GLOBAL):
-            exchange = (ExchangeType.BTCTURK if market == MarketType.CRYPTO_TR
-                        else ExchangeType.COINBASE)
-            venue = "BtcTurk" if market == MarketType.CRYPTO_TR else "Coinbase"
+        if market in (MarketType.CRYPTO, MarketType.CRYPTO_TR, MarketType.CRYPTO_GLOBAL):
             quotes = []
             for sym in symbols:
+                on_btcturk = resolve_market(market, sym) == MarketType.CRYPTO_TR
+                exchange = ExchangeType.BTCTURK if on_btcturk else ExchangeType.COINBASE
+                venue = "BtcTurk" if on_btcturk else "Coinbase"
                 raw = await self.get_crypto_market(sym, exchange, DataType.TICKER)
                 ticker = raw.get("ticker") or {}
                 if not ticker:

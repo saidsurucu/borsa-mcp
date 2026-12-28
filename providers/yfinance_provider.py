@@ -728,10 +728,12 @@ class YahooFinanceProvider:
             macd_histogram = None
             if ema_12 is not None and ema_26 is not None:
                 macd = ema_12 - ema_26
-                macd_signal_series = pd.Series([macd]).ewm(span=9).mean().iloc[-1] if not pd.isna(macd) else None
-                macd_signal = float(macd_signal_series) if macd_signal_series is not None else None
-                macd_histogram = float(macd - macd_signal) if macd_signal is not None else None
+                # The signal line is the 9-period EMA of the MACD *series*. Smoothing only
+                # its last value returned that value, so the histogram was always 0.
+                macd_series = hist['Close'].ewm(span=12).mean() - hist['Close'].ewm(span=26).mean()
                 macd = float(macd)
+                macd_signal = float(macd_series.ewm(span=9).mean().iloc[-1])
+                macd_histogram = macd - macd_signal
             
             # Bollinger Bands
             bollinger_upper = None

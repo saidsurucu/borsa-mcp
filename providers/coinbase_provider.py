@@ -157,6 +157,14 @@ class CoinbaseProvider:
                 error_message=str(e)
             )
     
+    @staticmethod
+    def _price_or_none(value: Any) -> Optional[float]:
+        """Coinbase sends an unavailable price as an empty string; that is not a 0 price."""
+        try:
+            return float(value) or None
+        except (TypeError, ValueError):
+            return None
+
     async def get_ticker(self, product_id: Optional[str] = None, quote_currency: Optional[str] = None) -> CoinbaseTickerSonucu:
         """
         Get ticker data for specific trading pair(s) or all pairs.
@@ -178,8 +186,8 @@ class CoinbaseProvider:
                         size=float(latest_trade.get('size', 0)),
                         time=latest_trade.get('time'),
                         side=latest_trade.get('side'),
-                        bid=0.0,  # Not available in this endpoint
-                        ask=0.0,  # Not available in this endpoint
+                        bid=self._price_or_none(data.get('best_bid')),
+                        ask=self._price_or_none(data.get('best_ask')),
                         volume=0.0  # Not available in this endpoint
                     )
                     tickers.append(ticker)
@@ -201,8 +209,8 @@ class CoinbaseProvider:
                         size=0.0,  # Not available in products endpoint
                         time=None,  # Not available in products endpoint
                         side=None,  # Not available in products endpoint
-                        bid=0.0,  # Not available in products endpoint
-                        ask=0.0,  # Not available in products endpoint
+                        bid=None,  # Not available in products endpoint
+                        ask=None,  # Not available in products endpoint
                         volume=float(product.get('volume_24h', 0))
                     )
                     tickers.append(ticker)
