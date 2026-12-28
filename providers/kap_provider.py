@@ -16,6 +16,8 @@ from models import (
 )
 from bs4 import BeautifulSoup
 
+from providers.blocking import run_blocking
+
 logger = logging.getLogger(__name__)
 
 class KAPProvider:
@@ -46,7 +48,7 @@ class KAPProvider:
             response.raise_for_status()
             
             # Read Excel data using pandas
-            df = pd.read_excel(io.BytesIO(response.content))
+            df = await run_blocking(pd.read_excel, io.BytesIO(response.content))
             
             all_companies = []
             for _, row in df.iterrows():
@@ -77,24 +79,29 @@ class KAPProvider:
             logger.info("Falling back to PDF method...")
             return await self._fetch_company_data_from_pdf()
     
+    @staticmethod
+    def _parse_company_pdf(content: bytes) -> List[SirketInfo]:
+        import pdfplumber
+        companies = []
+        with pdfplumber.open(io.BytesIO(content)) as pdf:
+            for page in pdf.pages:
+                for table in page.extract_tables():
+                    for row in table:
+                        if not row or len(row) < 3 or row[0] is None or "BIST KODU" in row[0]:
+                            continue
+                        ticker = (row[0] or "").strip()
+                        name = (row[1] or "").strip()
+                        city = (row[2] or "").strip()
+                        if ticker and name:
+                            companies.append(SirketInfo(sirket_adi=name, ticker_kodu=ticker, sehir=city))
+        return companies
+
     async def _fetch_company_data_from_pdf(self) -> Optional[List[SirketInfo]]:
         """Fallback method using PDF if Excel fails."""
         try:
-            import pdfplumber
             response = await self._http_client.get(self.PDF_URL)
             response.raise_for_status()
-            all_companies = []
-            with pdfplumber.open(io.BytesIO(response.content)) as pdf:
-                for page in pdf.pages:
-                    for table in page.extract_tables():
-                        for row in table:
-                            if not row or len(row) < 3 or row[0] is None or "BIST KODU" in row[0]:
-                                continue
-                            ticker = (row[0] or "").strip()
-                            name = (row[1] or "").strip()
-                            city = (row[2] or "").strip()
-                            if ticker and name:
-                                all_companies.append(SirketInfo(sirket_adi=name, ticker_kodu=ticker, sehir=city))
+            all_companies = await run_blocking(self._parse_company_pdf, response.content)
             logger.info(f"Successfully fetched {len(all_companies)} companies from KAP PDF.")
             return all_companies
         except Exception:

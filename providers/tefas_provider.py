@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 import os
 import borsapy as bp
 
+from providers.blocking import run_blocking
+
 logger = logging.getLogger(__name__)
 
 class TefasProvider:
@@ -298,7 +300,7 @@ class TefasProvider:
             return await self.search_funds_advanced(search_term, limit, "YAT", getattr(self, '_current_fund_category', 'all'))
         
         # Fallback to Takasbank for basic search if specified
-        return self.search_funds_takasbank(search_term, limit)
+        return await run_blocking(self.search_funds_takasbank, search_term, limit)
     
     def get_fund_detail(self, fund_code: str, include_price_history: bool = False) -> Dict[str, Any]:
         """
