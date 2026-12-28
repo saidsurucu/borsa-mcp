@@ -127,8 +127,24 @@ class TokenOptimizer:
                 logger.warning("No OHLC columns found, returning original data")
                 return data_points
             
-            # Resample data
-            resampled_df = df.resample(freq).agg(available_mapping).dropna()
+            # Unpublished values arrive as None; an all-None column would be dtype object.
+            for col in available_mapping:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+
+            # Only a missing close empties a bucket. Most BIST sub-indices publish
+            # nothing but a close, and dropping rows on any gap erased them entirely.
+            resampled = df.resample(freq)
+            resampled_df = pd.DataFrame({
+                col: resampled[col].sum(min_count=1) if how == 'sum' else resampled[col].agg(how)
+                for col, how in available_mapping.items()
+            })
+            # One known day must not stand in for the range of a whole week or month.
+            for col in ('acilis', 'en_yuksek', 'en_dusuk', 'open', 'high', 'low'):
+                if col in resampled_df.columns:
+                    known = df[col].notna().resample(freq).mean()
+                    resampled_df[col] = resampled_df[col].where(known > 0.5)
+            close_cols = [c for c in ('kapanis', 'close') if c in resampled_df.columns]
+            resampled_df = resampled_df.dropna(subset=close_cols) if close_cols else resampled_df.dropna(how='all')
 
             # Relabel each bucket with the LAST OBSERVATION IT ACTUALLY CONTAINS.
             #

@@ -537,9 +537,14 @@ async def get_technical_analysis(
                 )
             else:
                 pivots = await market_router.get_pivot_points(symbols[0], resolved)
-                result["pivots"] = {
-                    k: v for k, v in pivots.items() if k != "metadata"
-                }
+                if pivots.get("error"):
+                    result.setdefault("warnings", []).append(
+                        f"Pivot points are unavailable: {pivots['error']}"
+                    )
+                else:
+                    result["pivots"] = {
+                        k: v for k, v in pivots.items() if k not in ("metadata", "error")
+                    }
 
         return shape(result)
     except Exception as e:
@@ -1250,24 +1255,28 @@ async def get_bond_yields(
         provider = BorsapyBondProvider()
         result = await provider.get_tahvil_faizleri()
 
-        # Return raw dict without Pydantic validation
+        # The provider collects failures instead of raising. With nothing fetched, an
+        # empty success would read as "Turkey has no bond yields".
+        failures = result.get("uyarilar") or []
+        if not result.get("tahviller"):
+            raise RuntimeError(result.get("error") or "; ".join(failures) or "no bond yields returned")
+
         yields = []
         risk_free = None
 
-        if result and result.get("tahviller"):
-            for t in result["tahviller"]:
-                yields.append({
-                    "name": t.get("tahvil_adi"),
-                    "maturity": t.get("vade"),
-                    "yield_rate": t.get("faiz_orani"),
-                    "change": t.get("degisim_yuzde"),
-                    "timestamp": None
-                })
-            # Use 10Y yield as risk-free rate
-            if result.get("tahvil_lookup"):
-                risk_free = result["tahvil_lookup"].get("10Y")
+        for t in result["tahviller"]:
+            yields.append({
+                "name": t.get("tahvil_adi"),
+                "maturity": t.get("vade"),
+                "yield_rate": t.get("faiz_orani"),
+                "change": t.get("degisim_yuzde"),
+                "timestamp": None
+            })
+        # Use 10Y yield as risk-free rate
+        if result.get("tahvil_lookup"):
+            risk_free = result["tahvil_lookup"].get("10Y")
 
-        return shape({
+        response = {
             "metadata": {
                 "market": "fx",
                 "symbols": ["bonds"],
@@ -1277,7 +1286,10 @@ async def get_bond_yields(
             "country": country,
             "yields": yields,
             "risk_free_rate": risk_free
-        })
+        }
+        if failures:
+            response["warnings"] = [f"Some maturities could not be fetched: {'; '.join(failures)}"]
+        return shape(response)
     except Exception as e:
         logger.exception("Error in get_bond_yields")
         raise classify_tool_error(e, "Bond yields fetch") from e

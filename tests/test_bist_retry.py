@@ -1,9 +1,7 @@
-"""BIST history must survive a flaky websocket.
+"""BIST history must survive a transient source failure.
 
-borsapy reaches BIST through a TradingView websocket that fails roughly half the time
-with `APIError: No data received for BIST:<TICKER>`. Nothing retried anywhere, so a
-single transient drop surfaced to the caller as a hard error — and it made this repo's
-own test suite unreliable, which is how it was noticed.
+borsapy reads BIST history over HTTP. Without a retry, a single dropped request surfaces
+to the caller as a hard error.
 """
 from unittest.mock import MagicMock, patch
 
@@ -22,13 +20,13 @@ def _frame():
     )
 
 
-def test_a_transient_websocket_drop_is_retried():
+def test_a_transient_failure_is_retried():
     calls = {"n": 0}
 
     def history(**kwargs):
         calls["n"] += 1
         if calls["n"] < 3:
-            raise RuntimeError("No data received for BIST:GARAN")
+            raise RuntimeError("connection reset")
         return _frame()
 
     ticker = MagicMock()
@@ -49,7 +47,7 @@ def test_a_persistent_failure_still_raises_rather_than_retrying_forever():
 
     def history(**kwargs):
         calls["n"] += 1
-        raise RuntimeError("No data received for BIST:GARAN")
+        raise RuntimeError("connection reset")
 
     ticker = MagicMock()
     ticker.history = history

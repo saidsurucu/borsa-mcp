@@ -49,12 +49,13 @@ class FinansalTabloSonucu(BaseModel):
 class FinansalVeriNoktasi(BaseModel):
     """Represents a single data point in a time series (OHLCV)."""
     tarih: datetime.datetime = Field(description="The timestamp for this data point.")
-    acilis: float = Field(description="Opening price.")
-    en_yuksek: float = Field(description="Highest price.")
-    en_dusuk: float = Field(description="Lowest price.")
+    # Optional: BIST sub-indices and a few stock sessions have a published close only.
+    acilis: Optional[float] = Field(None, description="Opening price, null when the source publishes none.")
+    en_yuksek: Optional[float] = Field(None, description="Highest price, null when the source publishes none.")
+    en_dusuk: Optional[float] = Field(None, description="Lowest price, null when the source publishes none.")
     kapanis: float = Field(description="Closing price.")
-    # Optional because "the source published no volume" is a real answer: TradingView
-    # sends no volume series for most BIST sub-indices. A required float forced that
+    # Optional because "the source published no volume" is a real answer: no
+    # volume series exists for the BIST sub-indices. A required float forced that
     # silence to be spelled 0, which reads as "nothing traded" (issue #14).
     hacim: Optional[float] = Field(None, description="Trading volume, null when the source publishes none.")
 
