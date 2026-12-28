@@ -110,7 +110,7 @@ async def test_fund_data_carries_the_cutoff_and_valor():
 # --- 3. The docs must describe the surface that exists -----------------------
 
 REMOVED = ("get_pivot_points", "get_quick_info", "get_fx_data", "get_dividends",
-           "get_screener_help", "get_scanner_help", "get_regulations")
+           "get_screener_help", "get_scanner_help", "get_regulations", "scan_stocks")
 
 
 def test_claude_md_does_not_present_removed_tools_as_available():
@@ -133,7 +133,7 @@ def test_claude_md_does_not_present_removed_tools_as_available():
         and "`get_quote`" not in line
         and "`get_corporate_actions`" not in line
         and "`screen_securities(" not in line
-        and "`scan_stocks(" not in line
+        and "removed 2026-12" not in line
         and "`get_fund_data(" not in line
     }
     assert not offered, (
@@ -150,7 +150,7 @@ def test_claude_md_states_the_real_tool_count():
 
     doc = Path("CLAUDE.md").read_text()
     assert "28 unified tools" not in doc
-    assert "23" in doc
+    assert "The surface is 22 tools" in doc
 
 
 def test_the_package_version_is_not_still_0_8_0():

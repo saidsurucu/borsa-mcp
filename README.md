@@ -1,6 +1,6 @@
 # Borsa MCP: Türk Finans Piyasaları için MCP Sunucusu
 
-[![Star History Chart](https://api.star-history.com/svg?repos=saidsurucu/borsa-mcp&type=Date)](https://www.star-history.com/#saidsurucu/borsa-mcp&Date)
+[![Star History Chart](https://star-history.dera.page/svg?repos=saidsurucu/borsa-mcp&type=Date)](https://star-history.dera.page/#saidsurucu/borsa-mcp&Date)
 
 Borsa İstanbul (BIST) ve ABD (US) hisseleri, TEFAS fonları, kripto paralar ve döviz/emtia verilerine LLM'ler üzerinden erişim sağlayan [FastMCP](https://gofastmcp.com/) sunucusu. KAP, Yahoo Finance, BtcTurk, Coinbase, borsapy ve TCMB gibi kaynaklardan **26 birleşik araç** ile kapsamlı finansal analiz.
 
@@ -83,7 +83,7 @@ Bitcoin'in TRY fiyatını kontrol et
 **28 Birleşik Araç ile Kapsamlı Finansal Analiz (v0.9.0):**
 
 * 📈 **Hisse Senetleri (BIST + US):** 758 BIST + tüm NYSE/NASDAQ şirketleri, tek araçla `market` parametresi ile
-* 🔍 **Teknik Tarama:** BIST teknik scanner (RSI, MACD, Supertrend, T3) + US screener (23 preset)
+* 🔍 **Hisse Tarama:** BIST ve US screener (hazır presetler veya özel filtreler)
 * 🆕 **TCMB EVDS:** 145 kategori, on binlerce makro seri — faiz, döviz, ödemeler dengesi, enflasyon (`get_evds_data`, ücretsiz API key)
 * 🆕 **Makro Veriler:** TCMB enflasyon verileri ve hesaplama araçları (`get_macro_data`)
 * 🎯 **Pivot Points:** 3 direnç & 3 destek seviyesi hesaplama (klasik pivot formülü)
@@ -95,7 +95,7 @@ Bitcoin'in TRY fiyatını kontrol et
 * 📅 **Ekonomik Takvim:** TR, US, EU, DE, GB, JP, CN (7 ülke)
 * ☪️ **Katılım Finans:** Katılım finans uygunluk bilgisi (`include_islamic` parametresi)
 * 📰 **KAP Haberleri:** Liste + detay (`news_id` parametresi ile)
-* 📋 **Yardım Araçları:** `get_screener_help`, `get_scanner_help`, `get_regulations`
+* 📋 **Yardım Araçları:** `get_screener_help`, `get_regulations`
 * ⚡ **LLM Optimizasyonu:** İngilizce açıklamalar, domain-spesifik araç seçimi
 * 🚀 **FastMCP 2.14:** Response Caching + Background Tasks
 
@@ -186,7 +186,6 @@ Bu FastMCP sunucusu LLM modelleri için **26 birleşik araç** sunar. Tüm araç
 | `get_corporate_actions` | Sermaye artırımları, temettü geçmişi (BIST) | ✅ |
 | `get_news` | KAP haberleri + `news_id` ile detay | - |
 | `screen_securities` | 23 preset veya özel filtreler ile tarama | - |
-| `scan_stocks` | Teknik scanner (RSI, MACD, Supertrend, T3) | - |
 
 ### Kripto Araçları (1 araç - BtcTurk + Coinbase)
 | Araç | Açıklama |
@@ -213,7 +212,6 @@ Bu FastMCP sunucusu LLM modelleri için **26 birleşik araç** sunar. Tüm araç
 | `get_macro_data` | TCMB enflasyon verileri ve hesaplama (TÜFE/ÜFE, key gerekmez) |
 | `get_evds_data` | TCMB EVDS — 145 kategori, on binlerce makro seri (rates, FX, BoP, expectation surveys); katalog/arama key gerekmez, veri çekme için `EVDS_API_KEY` env var (ücretsiz: https://evds3.tcmb.gov.tr) |
 | `get_screener_help` | Screener presetleri ve filtre dokümantasyonu |
-| `get_scanner_help` | BIST scanner göstergeleri ve presetler |
 | `get_regulations` | Türk yatırım fonu mevzuatı |
 
 #### 🔑 EVDS Kurulumu

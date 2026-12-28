@@ -42,7 +42,7 @@ async def test_the_surface_is_23_tools():
     tools were removed, not seven.
     """
     tools = await tools_by_name(app)
-    assert len(tools) == 23, sorted(tools)
+    assert len(tools) == 22, sorted(tools)
 
 
 # --- get_technical_analysis absorbs get_pivot_points ------------------------
@@ -72,10 +72,9 @@ async def test_screener_help_is_a_flag_on_the_screener():
     assert "preset" in text.lower()
 
 
-async def test_scanner_help_is_a_flag_on_the_scanner():
-    text = await _call("scan_stocks", {"help": True})
-    lower = text.lower()
-    assert "rsi" in lower and "supertrend" in lower
+async def test_the_technical_scanner_is_gone():
+    """It queried TradingView's screener endpoint through a package that no longer exists."""
+    assert "scan_stocks" not in await tools_by_name(app)
 
 
 async def test_regulations_fold_into_the_fund_tool():

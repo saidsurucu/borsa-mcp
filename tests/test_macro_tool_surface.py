@@ -67,4 +67,4 @@ async def test_failed_tr_call_surfaces_an_error_not_zero_percent():
 async def test_tool_count_is_still_23():
     # 28 - 6 absorbed + compare_assets = 23.
     tools = await tools_by_name(app)
-    assert len(tools) == 23
+    assert len(tools) == 22

@@ -1451,31 +1451,6 @@ class MarketRouter:
                         "quarterly_earnings_growth": getattr(bv, 'ceyreklik_kazanc_buyumesi', None)
                     }
 
-            # Fallback to TradingView if yfinance has no data
-            if not next_date and not earnings_history:
-                try:
-                    from providers.borsapy_scanner_provider import BorsapyScannerProvider
-                    scanner = BorsapyScannerProvider()
-                    tv_data = await scanner.get_earnings_data(symbol)
-                    if tv_data:
-                        source = "tradingview"
-                        next_date = tv_data.get("earnings_release_next_date")
-                        last_date = tv_data.get("earnings_release_date")
-                        if last_date:
-                            earnings_history.append({
-                                "date": last_date,
-                                "eps_estimate": tv_data.get("eps_forecast_next_fq"),
-                                "eps_actual": tv_data.get("eps_basic_ttm"),
-                                "surprise_percent": None
-                            })
-                        growth_estimates = {
-                            "eps_ttm": tv_data.get("eps_basic_ttm"),
-                            "eps_diluted_ttm": tv_data.get("eps_diluted_ttm"),
-                            "eps_forecast_next_fq": tv_data.get("eps_forecast_next_fq")
-                        }
-                except Exception as e:
-                    logger.warning(f"TradingView earnings fallback failed for {symbol}: {e}")
-
         elif market == MarketType.US:
             result = await self._client.get_us_earnings(symbol)
             if result:
@@ -1508,7 +1483,12 @@ class MarketRouter:
             "symbol": symbol.upper(),
             "next_earnings_date": next_date,
             "earnings_history": earnings_history,
-            "growth_estimates": growth_estimates
+            "growth_estimates": growth_estimates,
+            # Without this an empty answer reads as "this company has no earnings".
+            "_warnings": [] if (next_date or earnings_history) else [
+                "Yahoo Finance returned no earnings date or EPS history; the data is "
+                "unavailable here, which does not mean the company reports none."
+            ]
         }
 
     async def get_earnings(
@@ -1523,17 +1503,22 @@ class MarketRouter:
         if not is_multi or len(symbol_list) == 1:
             single_result = await self._get_earnings_single(symbol_list[0], market)
             source = single_result.pop("_source")
+            warnings = single_result.pop("_warnings")
             return {
-                "metadata": self._create_metadata(market, symbol_list, source),
+                "metadata": self._create_metadata(market, symbol_list, source, warnings=warnings),
                 **single_result
             }
+
+        warnings = []
 
         async def fetch_one(sym):
             result = await self._get_earnings_single(sym, market)
             result.pop("_source")
+            for w in result.pop("_warnings"):
+                warnings.append(f"{sym}: {w}")
             return result
 
-        return await self._fan_out_multi(symbol_list, market, "yfinance", fetch_one)
+        return await self._fan_out_multi(symbol_list, market, "yfinance", fetch_one, warnings=warnings)
 
     # --- Financial Statements ---
 
@@ -2022,53 +2007,6 @@ class MarketRouter:
             "preset": preset,
             "security_type": security_type,
             "filters_applied": custom_filters,
-            "stocks": stocks,
-            "total_count": len(stocks)
-        }
-
-    # --- Scanner ---
-
-    async def scan_stocks(
-        self,
-        index: str,
-        market: MarketType = MarketType.BIST,
-        condition: Optional[str] = None,
-        preset: Optional[str] = None,
-        timeframe: str = "1d"
-    ) -> Dict[str, Any]:
-        """Scan stocks by technical conditions. Returns raw dict."""
-        source = "borsapy"
-        stocks = []
-
-        if market == MarketType.BIST:
-            if condition:
-                result = await self._client.scan_bist_teknik(index, condition, timeframe)
-            elif preset:
-                result = await self._client.scan_bist_preset(index, preset, timeframe)
-            else:
-                result = await self._client.scan_bist_preset(index, "oversold", timeframe)
-
-            if result and result.results:
-                for h in result.results:
-                    stocks.append({
-                        "symbol": h.symbol,
-                        "name": h.name,
-                        "close": h.price,
-                        "change": h.change_percent,
-                        "volume": h.volume,
-                        "rsi": h.rsi,
-                        "macd": h.macd,
-                        "supertrend_direction": None,
-                        "t3": None,
-                        "additional_indicators": {}
-                    })
-
-        return {
-            "metadata": self._create_metadata(market, index, source),
-            "index": index,
-            "condition": condition,
-            "preset": preset,
-            "timeframe": timeframe,
             "stocks": stocks,
             "total_count": len(stocks)
         }
@@ -3687,99 +3625,6 @@ class MarketRouter:
             "filters": filters,
             "operators": operators,
             "example_queries": examples
-        }
-
-    # --- Scanner Help (Phase 8) ---
-
-    async def get_scanner_help(self) -> Dict[str, Any]:
-        """Get BIST scanner help with indicators, operators, and presets. Returns raw dict."""
-        source = "borsapy"
-
-        result = await self._client.get_scan_yardim()
-
-        indicators = []
-        operators = [">", "<", ">=", "<=", "==", "and", "or"]
-        presets = []
-        indices = ["XU030", "XU100", "XBANK", "XUSIN", "XUMAL", "XUHIZ", "XUTEK",
-                   "XHOLD", "XGIDA", "XELKT", "XILTM", "XK100", "XK050", "XK030"]
-        timeframes = ["1d", "1h", "4h", "1W"]
-        examples = [
-            "RSI < 30",
-            "RSI > 70",
-            "supertrend_direction == 1",
-            "close > t3 and RSI > 50",
-            "macd > 0 and volume > 10000000"
-        ]
-
-        if result:
-            if hasattr(result, 'indicators') and result.indicators:
-                indicator_examples = {
-                    "RSI": ("Relative Strength Index (0-100)", "0-100", "RSI < 30"),
-                    "macd": ("MACD histogram", None, "macd > 0"),
-                    "volume": ("Trading volume", None, "volume > 10000000"),
-                    "change": ("Daily change percentage", None, "change > 3"),
-                    "close": ("Closing price", None, "close > sma_50"),
-                    "SMA": ("Simple Moving Average (sma_50, sma_200)", None, "close > sma_50"),
-                    "EMA": ("Exponential Moving Average (ema_20)", None, "close > ema_20"),
-                    "market_cap": ("Market capitalization", None, "market_cap > 10000000000"),
-                    "supertrend_direction": ("Supertrend direction (1=bullish, -1=bearish)", "-1 to 1", "supertrend_direction == 1"),
-                    "t3": ("Tilson T3 Moving Average", None, "close > t3"),
-                }
-                for category, ind_list in result.indicators.items():
-                    for ind_name in ind_list:
-                        info = indicator_examples.get(ind_name, (f"{ind_name} indicator", None, None))
-                        indicators.append({
-                            "name": ind_name,
-                            "description": info[0],
-                            "range": info[1],
-                            "example": info[2]
-                        })
-            else:
-                indicators = [
-                    {"name": "RSI", "description": "Relative Strength Index (0-100)", "range": "0-100", "example": "RSI < 30"},
-                    {"name": "macd", "description": "MACD histogram", "range": None, "example": "macd > 0"},
-                    {"name": "volume", "description": "Trading volume", "range": None, "example": "volume > 10000000"},
-                    {"name": "change", "description": "Daily change percentage", "range": None, "example": "change > 3"},
-                    {"name": "close", "description": "Closing price", "range": None, "example": "close > sma_50"},
-                    {"name": "sma_50", "description": "50-day Simple Moving Average", "range": None, "example": "close > sma_50"},
-                    {"name": "ema_20", "description": "20-day Exponential Moving Average", "range": None, "example": "close > ema_20"},
-                    {"name": "supertrend_direction", "description": "Supertrend direction (1=bullish, -1=bearish)", "range": "-1 to 1", "example": "supertrend_direction == 1"},
-                    {"name": "t3", "description": "Tilson T3 Moving Average", "range": None, "example": "close > t3"},
-                    {"name": "bb_upper", "description": "Bollinger Band Upper", "range": None, "example": "close > bb_upper"},
-                    {"name": "bb_lower", "description": "Bollinger Band Lower", "range": None, "example": "close < bb_lower"},
-                ]
-
-            if hasattr(result, 'presets') and result.presets:
-                for p in result.presets:
-                    condition = p.condition if hasattr(p, 'condition') else None
-                    presets.append({
-                        "name": p.name,
-                        "description": p.description,
-                        "filters": [condition] if condition else None
-                    })
-            else:
-                presets = [
-                    {"name": "oversold", "description": "RSI < 30 (Oversold stocks)"},
-                    {"name": "overbought", "description": "RSI > 70 (Overbought stocks)"},
-                    {"name": "bullish_momentum", "description": "RSI > 50 and MACD > 0"},
-                    {"name": "bearish_momentum", "description": "RSI < 50 and MACD < 0"},
-                    {"name": "supertrend_bullish", "description": "Supertrend direction = 1 (Bullish)"},
-                    {"name": "supertrend_bearish", "description": "Supertrend direction = -1 (Bearish)"},
-                    {"name": "t3_bullish", "description": "Price above T3"},
-                    {"name": "t3_bearish", "description": "Price below T3"},
-                    {"name": "high_volume", "description": "Volume > 10M"},
-                    {"name": "big_gainers", "description": "Daily change > 3%"},
-                    {"name": "big_losers", "description": "Daily change < -3%"},
-                ]
-
-        return {
-            "metadata": self._create_metadata(MarketType.BIST, ["help"], source),
-            "available_indicators": indicators,
-            "available_operators": operators,
-            "available_presets": presets,
-            "available_indices": indices,
-            "available_timeframes": timeframes,
-            "example_conditions": examples
         }
 
     # --- Regulations (Phase 9) ---
