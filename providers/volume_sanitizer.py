@@ -1,37 +1,33 @@
 """Volume the source never published must not be reported as a number.
 
-TradingView — which borsapy reaches for every BIST symbol — publishes no volume for
-most BIST sub-indices (XHOLD, XULAS, XUSIN, ...). It says so in two different dialects,
-and both of them arrived here looking like measurements:
+No volume series is published for the BIST sub-indices (XHOLD, XULAS, XUSIN, ...); only
+XU100 has one. Sources say so in different dialects, and several of them arrive here
+looking like measurements:
 
-  * a quote carries the sentinel ``1e100`` — TradingView's "no data" marker
-  * a candle omits the volume field entirely, and borsapy substitutes ``0.0``
-    (see its ``timescale_update`` handler: "Some symbols (e.g. XGIDA and other
-    indices) return candles without a volume field")
+  * a missing value: ``None`` or NaN
+  * a bar with volume ``0``
+  * a "no data" marker such as ``1e100``
 
-Neither is an observation. ``0`` reads as *nothing traded in the BIST holding sector
-today*, which is false — XHOLD's 49 constituents turned over ~15.8bn TL on the day this
-was written. And ``1e100`` did worse than lie: ``HizliBilgi.volume`` is an
-``Optional[int]``, so ``get_quote("XHOLD")`` died with a Pydantic ``int_parsing_size``
-error and the sub-index was reported as a *failed symbol* — CLAUDE.md #15, a swallowed
-upstream quirk laundered into a claim about the market.
+None of these is an observation. ``0`` reads as *nothing traded in the BIST holding
+sector today*, which is false. And a marker did worse than lie: ``HizliBilgi.volume`` is
+an ``Optional[int]``, so ``get_quote("XHOLD")`` died with a Pydantic ``int_parsing_size``
+error and the sub-index was reported as a *failed symbol* (issue #14, CLAUDE.md #15).
 
-XU100 and XBANK *do* carry real volume from the same feed, so this cannot key off "is
-this an index". It keys off what the feed actually said, per symbol, per request.
+The rule does not key off "is this an index": it keys off what the source actually said,
+per symbol, per request.
 """
 import math
 from typing import Any, Dict, List, Optional
 
-# TradingView's chart protocol uses 1e100 for "this symbol has no such series".
 # Real BIST volume peaks around 1e10 lots (XU100 ~ 8e9); a TL-denominated figure
 # stays under 1e13. Anything past 1e15 is a marker, not a measurement.
 SENTINEL_THRESHOLD = 1e15
 
 NO_VOLUME_WARNING = (
-    "Volume is not published for this symbol by the upstream feed (TradingView), "
-    "so it is reported as absent rather than as 0. Most BIST sub-indices "
-    "(XHOLD, XULAS, XUSIN, ...) carry no volume series; XU100 and XBANK do. "
-    "A zero here would mean 'nothing traded', which is not what the source said."
+    "Volume is not published for this symbol by the upstream source, so it is reported "
+    "as absent rather than as 0. BIST sub-indices (XHOLD, XULAS, XUSIN, ...) carry no "
+    "volume history; XU100 does. A zero here would mean 'nothing traded', which is not "
+    "what the source said."
 )
 
 

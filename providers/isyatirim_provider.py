@@ -713,7 +713,7 @@ class IsYatirimProvider:
     @offloaded
     def get_finansal_oranlar(self, ticker_kodu: str) -> Dict[str, Any]:
         """
-        Get pre-calculated financial ratios from borsapy (TradingView/İş Yatırım data).
+        Get pre-calculated financial ratios from borsapy (İş Yatırım data).
 
         Returns:
         - F/K (P/E): trailingPE from borsapy
@@ -730,7 +730,7 @@ class IsYatirimProvider:
         try:
             import borsapy as bp
 
-            # Get ticker info from borsapy (uses TradingView data)
+            # Get ticker info from borsapy (quote and ratios from İş Yatırım)
             ticker = bp.Ticker(ticker_kodu.upper())
             info = ticker.info
 
@@ -783,7 +783,7 @@ class IsYatirimProvider:
                 "sirket_adi": company_name,
                 "kapanis_fiyati": last_price,
 
-                # Core Ratios (pre-calculated from borsapy/TradingView)
+                # Core Ratios (pre-calculated from borsapy)
                 "fk_orani": fk_orani,  # P/E
                 "fd_favok": fd_favok,  # EV/EBITDA
                 "fd_satislar": fd_satislar,  # EV/Sales
@@ -802,7 +802,7 @@ class IsYatirimProvider:
                 "yabanci_orani": info.get("foreignRatio"),
 
                 # Metadata
-                "kaynak": "borsapy (TradingView)",
+                "kaynak": "borsapy (İş Yatırım)",
                 "guncelleme_tarihi": datetime.now().isoformat()
             }
 

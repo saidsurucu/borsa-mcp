@@ -537,9 +537,14 @@ async def get_technical_analysis(
                 )
             else:
                 pivots = await market_router.get_pivot_points(symbols[0], resolved)
-                result["pivots"] = {
-                    k: v for k, v in pivots.items() if k != "metadata"
-                }
+                if pivots.get("error"):
+                    result.setdefault("warnings", []).append(
+                        f"Pivot points are unavailable: {pivots['error']}"
+                    )
+                else:
+                    result["pivots"] = {
+                        k: v for k, v in pivots.items() if k not in ("metadata", "error")
+                    }
 
         return shape(result)
     except Exception as e:

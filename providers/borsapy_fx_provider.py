@@ -189,17 +189,13 @@ class BorsapyFXProvider:
                 error_message=str(e)
             )
 
-    # Assets that support intraday data via TradingView (borsapy 0.5.3+)
-    INTRADAY_ASSETS = {
-        "USD", "EUR", "GBP", "JPY",  # Major FX pairs with TRY
-        "ons", "XAG-USD", "XPT-USD", "XPD-USD",  # Precious metals
-        "BRENT", "WTI"  # Energy
-    }
+    # Assets with intraday bars in borsapy. Metals have daily data only.
+    INTRADAY_ASSETS = {"USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "BRENT"}
 
     async def get_asset_daily(self, asset: str, limit: int = 60) -> DovizcomDakikalikSonucu:
         """
         Get minute-by-minute data for an asset (up to 60 data points).
-        Uses borsapy TradingView integration for supported assets (USD, EUR, GBP, JPY, metals, energy).
+        Uses borsapy intraday bars for currencies and Brent.
         Falls back to legacy provider for other assets.
         """
         try:
@@ -217,19 +213,17 @@ class BorsapyFXProvider:
                 logger.info(f"Using legacy provider for {asset} (fallback asset)")
                 return await self._get_legacy_provider().get_asset_daily(asset, limit)
 
-            # Check if asset supports intraday via TradingView
+            # Check if asset has intraday bars in borsapy
             if asset not in self.INTRADAY_ASSETS:
-                # Assets like CHF, CAD, AUD don't have TRY pairs on TradingView
                 logger.info(f"Asset {asset} doesn't support intraday, using legacy provider")
                 return await self._get_legacy_provider().get_asset_daily(asset, limit)
 
-            # Use borsapy with interval parameter (TradingView data)
+            # Use borsapy with interval parameter (intraday bars)
             borsapy_asset = self._get_borsapy_asset(asset)
-            logger.info(f"Fetching {asset} minute data via borsapy TradingView (mapped to: {borsapy_asset})")
+            logger.info(f"Fetching {asset} minute data via borsapy (mapped to: {borsapy_asset})")
 
             fx = await self._run_sync(bp.FX, borsapy_asset)
-            # Get intraday data - borsapy 0.5.3+ supports interval parameter
-            df = await self._run_sync(lambda: fx.history(period="1g", interval="1m"))
+            df = await self._run_sync(lambda: fx.history(period="1d", interval="1m"))
 
             if df is None or df.empty:
                 return DovizcomDakikalikSonucu(

@@ -2,16 +2,15 @@
 
 Reported as issue #14 ("BIST100 Alt Endeks Hacim Verileri 0 Dönüyor").
 
-TradingView — which borsapy reaches for every BIST symbol — publishes no volume for
-most BIST sub-indices (XHOLD, XULAS, XUSIN, ...). It says so in two dialects, and both
-arrived downstream looking like measurements:
+No volume series is published for the BIST sub-indices (XHOLD, XULAS, XUSIN, ...). A
+source can say so with a missing value, a zero or a marker such as 1e100, and all of
+them arrived downstream looking like measurements.
 
-  * a quote carries the sentinel 1e100 (TradingView's "no data")
-  * a candle omits the volume field; borsapy substitutes 0.0
-
-XU100 and XBANK *do* carry real volume, so the rule cannot key off "is an index" — it
-keys off what the feed actually said.
+XU100 *does* carry real volume, so the rule cannot key off "is an index" — it keys off
+what the source actually said.
 """
+import re
+
 import pytest
 
 from providers.volume_sanitizer import (
@@ -28,7 +27,7 @@ def test_real_volume_passes_through():
     assert sanitize_volume(6.779) == 6.779
 
 
-def test_tradingview_sentinel_becomes_none():
+def test_no_data_marker_becomes_none():
     """1e100 is not a volume. get_quote('XHOLD') used to die on it: HizliBilgi.volume
     is an Optional[int], so Pydantic raised int_parsing_size and a live sub-index was
     reported as a failed symbol."""
@@ -86,7 +85,7 @@ def test_empty_series_reports_nothing_published():
 
 # --- The tools --------------------------------------------------------------
 
-_NO_VOLUME_INDEX = "XHOLD"   # TradingView publishes no volume for it
+_NO_VOLUME_INDEX = "XHOLD"   # no volume history is published for it
 _WITH_VOLUME_INDEX = "XU100"  # ... but does for this one
 
 
@@ -163,7 +162,13 @@ async def test_index_data_does_not_print_a_101_digit_volume():
         })
     text = result.content[0].text
     assert "1000000000000000015902891109759918" not in text
-    assert NO_VOLUME_WARNING.split(".")[0] in text
+    # Today's quote does carry a volume for sub-indices; only their history does not.
+    # Either way the answer must be a real figure or an explicit absence.
+    volume = re.search(r"^volume: (\d+)$", text, re.M)
+    if volume:
+        assert 0 < int(volume.group(1)) < 1e13
+    else:
+        assert NO_VOLUME_WARNING.split(".")[0] in text
 
 
 @pytest.mark.live

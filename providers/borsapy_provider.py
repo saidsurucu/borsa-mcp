@@ -22,6 +22,11 @@ from providers.volume_sanitizer import sanitize_volume
 
 logger = logging.getLogger(__name__)
 
+
+def _known(value: Any) -> Optional[float]:
+    """A price from a DataFrame cell, or None where the source published none (NaN)."""
+    return None if pd.isna(value) else float(value)
+
 serialize_kap_member_lookup()
 
 # borsapy takes yfinance-style periods natively. It does NOT reject unknown
@@ -159,10 +164,8 @@ class BorsapyProvider:
             open_price=self._safe_getattr(fast_info, 'open'),
             day_high=self._safe_getattr(fast_info, 'day_high', 'high'),
             day_low=self._safe_getattr(fast_info, 'day_low', 'low'),
-            # TradingView answers 1e100 ("no data") for symbols without a volume
-            # series — most BIST sub-indices. HizliBilgi.volume is an Optional[int],
-            # so that sentinel raised int_parsing_size and get_quote('XHOLD')
-            # reported a live index as a failed symbol.
+            # HizliBilgi.volume is an Optional[int]: a NaN or a "no data" marker from
+            # the source must become None, or a live index is reported as failed.
             volume=sanitize_volume(self._safe_getattr(fast_info, 'volume')),
             average_volume=sanitize_volume(
                 info.get('averageVolume') or info.get('average_volume')
@@ -190,14 +193,13 @@ class BorsapyProvider:
     # HISTORICAL DATA METHODS
     # =========================================================================
 
-    # borsapy reaches BIST over a TradingView websocket that drops roughly half the
-    # time with "No data received for BIST:<TICKER>". Nothing retried anywhere, so one
-    # transient failure became a hard error for the caller.
+    # BIST history comes from Yahoo Finance and İş Yatırım over HTTP. Without a retry,
+    # one transient failure there becomes a hard error for the caller.
     _HISTORY_ATTEMPTS = 3
     _HISTORY_BACKOFF_SECONDS = 0.5
 
     def _history_with_retry(self, ticker, ticker_kodu: str, **kwargs):
-        """ticker.history(), retried through a flaky websocket.
+        """ticker.history(), retried through a transient source failure.
 
         A persistent failure still raises — this retries a transport drop, it does not
         paper over a ticker that genuinely has no data.
@@ -276,12 +278,13 @@ class BorsapyProvider:
 
                 nokta = FinansalVeriNoktasi(
                     tarih=tarih,
-                    acilis=row.get('Open'),
-                    en_yuksek=row.get('High'),
-                    en_dusuk=row.get('Low'),
+                    # BIST publishes only a close for most sub-indices: NaN -> None.
+                    acilis=_known(row.get('Open')),
+                    en_yuksek=_known(row.get('High')),
+                    en_dusuk=_known(row.get('Low')),
                     kapanis=row.get('Close'),
-                    # Not `or 0`: a missing volume field (TradingView sends none
-                    # for most BIST sub-indices) is absence, and the router decides
+                    # Not `or 0`: a missing volume (none is published for the
+                    # BIST sub-indices) is absence, and the router decides
                     # what to say about it once it can see the whole series.
                     hacim=sanitize_volume(row.get('Volume'))
                 )
@@ -615,7 +618,7 @@ class BorsapyProvider:
         """Performs technical analysis using borsapy historical data."""
         try:
             ticker = self._get_ticker(ticker_kodu)
-            hist = ticker.history(period="6ay", adjust=False)  # 6 months of data
+            hist = ticker.history(period="6mo", adjust=False)  # 6 months of data
 
             if hist is None or hist.empty:
                 return {"error": f"No historical data for {ticker_kodu}"}
@@ -734,7 +737,7 @@ class BorsapyProvider:
         """Calculates daily pivot points using borsapy historical data."""
         try:
             ticker = self._get_ticker(ticker_kodu)
-            hist = ticker.history(period="5g", adjust=False)  # Last 5 days
+            hist = ticker.history(period="5d", adjust=False)  # Last 5 days
 
             if hist is None or hist.empty or len(hist) < 2:
                 return {"error": f"Insufficient data for {ticker_kodu}"}
@@ -744,6 +747,10 @@ class BorsapyProvider:
             high = prev_day['High']
             low = prev_day['Low']
             close = prev_day['Close']
+            if pd.isna(high) or pd.isna(low):
+                # Every comparison with NaN is false, which used to read as
+                # "below all supports".
+                return {"error": f"No high/low is published for {ticker_kodu}, so pivots cannot be calculated"}
             current_price = hist.iloc[-1]['Close']
 
             # Classic Pivot Point Formula

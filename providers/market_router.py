@@ -587,10 +587,10 @@ class MarketRouter:
                     date_str = date_val.isoformat() if hasattr(date_val, 'isoformat') else str(date_val)
                     data_points.append({
                         "date": date_str,
-                        "open": dp.get("acilis") or 0.0,
-                        "high": dp.get("en_yuksek") or 0.0,
-                        "low": dp.get("en_dusuk") or 0.0,
-                        "close": dp.get("kapanis") or 0.0,
+                        "open": dp.get("acilis"),
+                        "high": dp.get("en_yuksek"),
+                        "low": dp.get("en_dusuk"),
+                        "close": dp.get("kapanis"),
                         "volume": sanitize_volume(dp.get("hacim")),
                         "adj_close": None
                     })
@@ -727,7 +727,7 @@ class MarketRouter:
             data_points = self._clamp_to_window(data_points, start_date, end_date)
 
         # A feed that publishes no volume for a symbol says so by omission, and
-        # borsapy fills the gap with 0.0. Forwarding that turned TradingView's silence
+        # an upstream may fill the gap with 0. Forwarding that turned the silence
         # about XHOLD into "nothing traded in the holding sector for a month" (#14).
         volume_published = sanitize_series_volume(data_points)
 
@@ -1085,10 +1085,12 @@ class MarketRouter:
         position = None
         nearest_support = None
         nearest_resistance = None
+        error = None
 
         if market == MarketType.BIST:
             result = await self._client.get_pivot_points(symbol.upper())
             if result:
+                error = result.get("error")
                 if result.get("mevcut_durum"):
                     md = result["mevcut_durum"]
                     current_price = md.get("mevcut_fiyat")
@@ -1150,7 +1152,8 @@ class MarketRouter:
             "levels": levels,
             "position": position,
             "nearest_support": nearest_support,
-            "nearest_resistance": nearest_resistance
+            "nearest_resistance": nearest_resistance,
+            "error": error
         }
 
     # --- Analyst Data ---
@@ -2821,8 +2824,7 @@ class MarketRouter:
                 "high": info.get("high"),
                 "low": info.get("low"),
                 "previous_close": info.get("prev_close"),
-                # 1e100 is TradingView's "no data", not a volume. It used to be
-                # rendered in full: a 101-digit integer where XHOLD's turnover belongs.
+                # A NaN or a "no data" marker is absence, not a volume.
                 "volume": sanitize_volume(info.get("volume")),
             }
             if index_info["volume"] is None:
