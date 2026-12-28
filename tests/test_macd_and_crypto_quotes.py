@@ -1,10 +1,12 @@
-"""Five answers that looked healthy and were wrong (found live, 2026-12-29).
+"""Seven answers that looked healthy and were wrong (found live, 2026-12-29).
 
 1. US MACD: the signal line was the EMA of a one-element series, i.e. the MACD itself.
 2. A list mixing BtcTurk and Coinbase pairs was sent whole to the first pair's exchange.
 3. Coinbase quotes carried bid 0 and ask 0, although the endpoint returns both.
 4. BIST EMA 12 and EMA 26 were reported as ema_20 and ema_50.
 5. Bollinger Bands were computed and then lost (BIST, US, Coinbase).
+6. US SMA 5/10 and EMA 12/26 were computed and then lost the same way.
+7. BIST indicators and pivots ran on raw prices, so a split read as a crash.
 """
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -157,3 +159,39 @@ async def test_bollinger_bands_reach_the_caller(router, symbol, market):
     assert ind["bb_middle"] == pytest.approx(middle)
     assert ind["bb_upper"] == pytest.approx(middle + 2 * std)
     assert ind["bb_lower"] == pytest.approx(middle - 2 * std)
+
+
+# --- 6. US moving averages ---------------------------------------------------
+
+async def test_us_moving_averages_reach_the_caller(router):
+    with _serve_history(router, MarketType.US):
+        averages = (await router.get_technical_analysis("AAPL", MarketType.US))["moving_averages"]
+    assert averages["sma_5"] == pytest.approx(CLOSE.iloc[-5:].mean())
+    assert averages["sma_10"] == pytest.approx(CLOSE.iloc[-10:].mean())
+    assert averages["ema_12"] == pytest.approx(CLOSE.ewm(span=12).mean().iloc[-1])
+    assert averages["ema_26"] == pytest.approx(CLOSE.ewm(span=26).mean().iloc[-1])
+
+
+# --- 7. Splits ---------------------------------------------------------------
+
+def _split_on_the_last_bar():
+    """A 6-for-1 split today: only the adjusted series is on one price scale."""
+    raw = HIST.copy()
+    raw.loc[raw.index[:-1], ["Open", "High", "Low", "Close"]] *= 6
+    history = lambda period=None, adjust=True, **_: HIST if adjust else raw  # noqa: E731
+    return patch("providers.borsapy_provider.bp.Ticker",
+                 return_value=SimpleNamespace(history=history, info={}))
+
+
+async def test_bist_indicators_are_split_adjusted(router):
+    with _split_on_the_last_bar():
+        result = await router.get_technical_analysis("AKFYE", MarketType.BIST)
+    assert result["moving_averages"]["sma_50"] == pytest.approx(CLOSE.iloc[-50:].mean())
+    assert result["indicators"]["bb_middle"] == pytest.approx(CLOSE.iloc[-20:].mean())
+
+
+async def test_bist_pivots_are_split_adjusted(router):
+    with _split_on_the_last_bar():
+        levels = (await router.get_pivot_points("AKFYE", MarketType.BIST))["levels"]
+    # High, low and close of the previous bar are close+1, close-1 and close.
+    assert levels["pivot"] == pytest.approx(CLOSE.iloc[-2])

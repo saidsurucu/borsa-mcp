@@ -1390,6 +1390,8 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             "macd": teknik.get("macd"),
             "macd_signal": teknik.get("macd_signal"),
             "macd_histogram": teknik.get("macd_histogram"),
+            "sma_5": hareketli.get("sma_5"),
+            "sma_10": hareketli.get("sma_10"),
             "sma_20": hareketli.get("sma_20"),
             "sma_50": hareketli.get("sma_50"),
             "sma_200": hareketli.get("sma_200"),

@@ -618,7 +618,9 @@ class BorsapyProvider:
         """Performs technical analysis using borsapy historical data."""
         try:
             ticker = self._get_ticker(ticker_kodu)
-            hist = ticker.history(period="6mo", adjust=False)  # 6 months of data
+            # Split-adjusted: on raw prices a split is a price cliff, and every average,
+            # RSI, MACD and band whose window spans it is wrong.
+            hist = ticker.history(period="6mo", adjust=True)  # 6 months of data
 
             if hist is None or hist.empty:
                 return {"error": f"No historical data for {ticker_kodu}"}
@@ -737,7 +739,7 @@ class BorsapyProvider:
         """Calculates daily pivot points using borsapy historical data."""
         try:
             ticker = self._get_ticker(ticker_kodu)
-            hist = ticker.history(period="5d", adjust=False)  # Last 5 days
+            hist = ticker.history(period="5d", adjust=True)  # Last 5 days
 
             if hist is None or hist.empty or len(hist) < 2:
                 return {"error": f"Insufficient data for {ticker_kodu}"}
@@ -840,7 +842,7 @@ class BorsapyProvider:
                 try:
                     ticker = self._get_ticker(ticker_kodu)
                     info = ticker.info
-                    hist = ticker.history(period="1y", adjust=False)
+                    hist = ticker.history(period="1y", adjust=True)
 
                     # Calculate yearly return
                     yillik_getiri = None

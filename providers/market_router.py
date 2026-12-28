@@ -960,11 +960,8 @@ class MarketRouter:
                     "sma_20": ind.get("sma_20"),
                     "sma_50": ind.get("sma_50"),
                     "sma_200": ind.get("sma_200"),
-                    "ema_5": ind.get("ema_5"),
-                    "ema_10": ind.get("ema_10"),
-                    "ema_20": ind.get("ema_20"),
-                    "ema_50": ind.get("ema_50"),
-                    "ema_200": ind.get("ema_200")
+                    "ema_12": ind.get("ema_12"),
+                    "ema_26": ind.get("ema_26")
                 }
                 indicators = {
                     "rsi_14": ind.get("rsi_14"),
