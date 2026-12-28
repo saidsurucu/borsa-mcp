@@ -922,9 +922,9 @@ class MarketRouter:
                         "macd": ind.get("macd"),
                         "macd_signal": ind.get("macd_signal"),
                         "macd_histogram": ind.get("macd_histogram"),
-                        "bb_upper": ind.get("bb_upper"),
-                        "bb_middle": ind.get("bb_middle"),
-                        "bb_lower": ind.get("bb_lower")
+                        "bb_upper": ind.get("bollinger_upper"),
+                        "bb_middle": ind.get("bollinger_middle"),
+                        "bb_lower": ind.get("bollinger_lower")
                     }
                 if result.get("hareketli_ortalamalar"):
                     ma = result["hareketli_ortalamalar"]
@@ -960,20 +960,17 @@ class MarketRouter:
                     "sma_20": ind.get("sma_20"),
                     "sma_50": ind.get("sma_50"),
                     "sma_200": ind.get("sma_200"),
-                    "ema_5": ind.get("ema_5"),
-                    "ema_10": ind.get("ema_10"),
-                    "ema_20": ind.get("ema_20"),
-                    "ema_50": ind.get("ema_50"),
-                    "ema_200": ind.get("ema_200")
+                    "ema_12": ind.get("ema_12"),
+                    "ema_26": ind.get("ema_26")
                 }
                 indicators = {
                     "rsi_14": ind.get("rsi_14"),
                     "macd": ind.get("macd"),
                     "macd_signal": ind.get("macd_signal"),
                     "macd_histogram": ind.get("macd_histogram"),
-                    "bb_upper": ind.get("bb_upper"),
-                    "bb_middle": ind.get("bb_middle"),
-                    "bb_lower": ind.get("bb_lower")
+                    "bb_upper": ind.get("bollinger_upper"),
+                    "bb_middle": ind.get("bollinger_middle"),
+                    "bb_lower": ind.get("bollinger_lower")
                 }
                 if result.get("trend"):
                     t = result["trend"]

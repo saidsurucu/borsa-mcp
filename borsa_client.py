@@ -1390,14 +1390,16 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             "macd": teknik.get("macd"),
             "macd_signal": teknik.get("macd_signal"),
             "macd_histogram": teknik.get("macd_histogram"),
+            "sma_5": hareketli.get("sma_5"),
+            "sma_10": hareketli.get("sma_10"),
             "sma_20": hareketli.get("sma_20"),
             "sma_50": hareketli.get("sma_50"),
             "sma_200": hareketli.get("sma_200"),
             "ema_12": hareketli.get("ema_12"),
             "ema_26": hareketli.get("ema_26"),
-            "bollinger_upper": teknik.get("bollinger_ust"),
-            "bollinger_middle": teknik.get("bollinger_orta"),
-            "bollinger_lower": teknik.get("bollinger_alt"),
+            "bollinger_upper": teknik.get("bollinger_upper"),
+            "bollinger_middle": teknik.get("bollinger_middle"),
+            "bollinger_lower": teknik.get("bollinger_lower"),
         }
 
         # Determine overall trend from Turkish trend analysis
