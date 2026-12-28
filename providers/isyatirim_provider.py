@@ -9,6 +9,7 @@ import logging
 import time
 from typing import Dict, Any, List, Optional
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from providers.blocking import offloaded
 
@@ -1240,11 +1241,15 @@ class IsYatirimProvider:
         }
 
     def _ms_to_date(self, ms: Optional[int]) -> Optional[str]:
-        """Convert milliseconds timestamp to date string (YYYY-MM-DD)."""
+        """Convert epoch milliseconds to the Istanbul calendar day (YYYY-MM-DD).
+
+        Many records before 2015 are stamped 23:00 UTC of the previous day, so the
+        container's own timezone (UTC) would date them a day too early.
+        """
         if not ms:
             return None
         try:
-            return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(ms / 1000, tz=ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d")
         except (ValueError, OSError):
             return None
 
