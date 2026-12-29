@@ -5,6 +5,7 @@ fetching balance sheets, income statements, and cash flow statements for BIST co
 """
 import asyncio
 import httpx
+import json
 import logging
 import time
 from typing import Dict, Any, List, Optional
@@ -148,6 +149,7 @@ class IsYatirimProvider:
     def __init__(self):
         # In-memory cache with TTL
         self._cache = {}  # {cache_key: (data, timestamp)}
+        self._corporate_action_requests = {}  # in flight, shared by overlapping callers
         logger.info("Initialized İş Yatırım Provider with TTL cache (5 min)")
 
     def _get_cache_key(self, ticker_kodu: str, period_type: str) -> str:
@@ -1083,50 +1085,42 @@ class IsYatirimProvider:
         Returns:
             List of corporate action records from API
         """
+        # Capital increases and dividend rates are asked for together and come from this
+        # one response, so callers that overlap share the request.
+        key = (asyncio.get_running_loop(), ticker_kodu.upper(), yil)
+        task = self._corporate_action_requests.get(key)
+        if task is None:
+            task = asyncio.create_task(self._fetch_corporate_actions(ticker_kodu.upper(), yil))
+            self._corporate_action_requests[key] = task
+            task.add_done_callback(lambda _: self._corporate_action_requests.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _fetch_corporate_actions(self, ticker_kodu: str, yil: int) -> List[Dict[str, Any]]:
+        """One request to İş Yatırım. Raises on failure: [] means "nothing on record"."""
+        payload = {
+            "hisseKodu": ticker_kodu,
+            "hisseTanimKodu": "",
+            "yil": yil,
+            "zaman": "HEPSI",
+            "endeksKodu": "09",
+            "sektorKodu": ""
+        }
         try:
-            url = f"{self.COMPANY_INFO_URL}/GetSermayeArttirimlari"
-            payload = {
-                "hisseKodu": ticker_kodu.upper(),
-                "hisseTanimKodu": "",
-                "yil": yil,
-                "zaman": "HEPSI",
-                "endeksKodu": "09",
-                "sektorKodu": ""
-            }
-
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            # The service has been seen taking 11 seconds to answer.
+            async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(
-                    url,
+                    f"{self.COMPANY_INFO_URL}/GetSermayeArttirimlari",
                     json=payload,
-                    headers={
-                        **self.HEADERS,
-                        'Content-Type': 'application/json; charset=UTF-8'
-                    }
+                    headers={**self.HEADERS, 'Content-Type': 'application/json; charset=UTF-8'},
                 )
-
-                if response.status_code != 200:
-                    logger.warning(f"GetSermayeArttirimlari HTTP {response.status_code} for {ticker_kodu}")
-                    return []
-
-                data = response.json()
-
+                response.raise_for_status()
                 # API returns {"d": "JSON_STRING"}
-                import json
-                raw_data = data.get("d", "[]")
-                if isinstance(raw_data, str):
-                    items = json.loads(raw_data)
-                else:
-                    items = raw_data
-
-                logger.info(f"Fetched {len(items)} corporate actions for {ticker_kodu}")
-                return items
-
-        except httpx.TimeoutException:
-            logger.warning(f"GetSermayeArttirimlari timeout for {ticker_kodu}")
-            return []
-        except Exception as e:
-            logger.error(f"GetSermayeArttirimlari error for {ticker_kodu}: {e}")
-            return []
+                raw_data = response.json()["d"]
+        except httpx.TimeoutException as e:
+            raise RuntimeError(f"İş Yatırım did not answer in time for {ticker_kodu}") from e
+        items = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+        logger.info(f"Fetched {len(items)} corporate actions for {ticker_kodu}")
+        return items
 
     async def get_sermaye_artirimlari(self, ticker_kodu: str, yil: int = 0) -> Dict[str, Any]:
         """

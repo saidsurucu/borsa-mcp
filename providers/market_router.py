@@ -1857,6 +1857,13 @@ class MarketRouter:
     # A blue chip can carry 60 years of quarterly dividends. Keep the recent ones.
     _MAX_DIVIDEND_ROWS = 24
 
+    @staticmethod
+    def _unwrap(result: Any) -> Any:
+        """A result of gather(return_exceptions=True), raised if it is an exception."""
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
     async def _get_corporate_actions_single(
         self,
         symbol: str,
@@ -1869,9 +1876,15 @@ class MarketRouter:
         # An absent section and a failed fetch look identical once rendered; say which.
         fetch_errors: List[str] = []
 
+        payout_task = asyncio.ensure_future(self._get_dividends_single(symbol, market))
         if market == MarketType.BIST:
+            increases, rates = await asyncio.gather(
+                self._client.get_sermaye_artirimlari(symbol, yil=year or 0),
+                self._client.get_isyatirim_temettu(symbol, yil=year or 0),
+                return_exceptions=True,
+            )
             try:
-                result = await self._client.get_sermaye_artirimlari(symbol, yil=year or 0)
+                result = self._unwrap(increases)
                 if result and result.get("sermaye_artirimlari"):
                     for sa in result["sermaye_artirimlari"]:
                         capital_increases.append({
@@ -1891,7 +1904,7 @@ class MarketRouter:
                 fetch_errors.append(f"Capital increases could not be fetched: {e}")
 
             try:
-                result = await self._client.get_isyatirim_temettu(symbol, yil=year or 0)
+                result = self._unwrap(rates)
                 if result and result.get("temettuler"):
                     for t in result["temettuler"]:
                         dividend_history.append({
@@ -1913,7 +1926,7 @@ class MarketRouter:
         # are İş Yatırım's gross percentages of nominal. Collapsing them into one list
         # called `dividend_history` (as both tools did, separately) would have silently
         # mixed lira-per-share with percent-of-nominal.
-        payout = await self._get_dividends_single(symbol, market)
+        payout = await payout_task
 
         dividends = payout.get("dividend_history") or []
         splits = payout.get("stock_splits") or []

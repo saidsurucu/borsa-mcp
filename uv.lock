@@ -128,7 +128,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
-    { name = "borsapy", specifier = ">=0.13.0" },
+    { name = "borsapy", specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=4.2.11" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "lxml", specifier = ">=6.2.1" },
@@ -147,7 +147,7 @@ dev = [{ name = "pytest-asyncio", specifier = ">=1.4.0" }]
 
 [[package]]
 name = "borsapy"
-version = "0.14.0"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -163,9 +163,9 @@ dependencies = [
     { name = "urllib3" },
     { name = "yfinance" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d9/d0/67d55ffa76e32850ea018aa9711d4df3a175971cd1d1d6c70ae69e862828/borsapy-0.14.0.tar.gz", hash = "sha256:a08fb33386fc2115e81f3d85c211739675df73ef71d1f7b0f27c595a2029ee1b", size = 3152330, upload-time = "2026-12-28T22:32:42.562Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/f1/4eb342e9ab895bffe52247c21c437c96a5d17275c55f0e69b55f23548967/borsapy-0.15.0.tar.gz", hash = "sha256:0babb28cd7b986751dd13ee5c85ce55072afd6cd1504dea38e8246977910c562", size = 3164259, upload-time = "2026-12-29T06:13:13.164Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b7/94/fb7a6d314a688c21f12bbf540feb00a25b2cc51b3dad56813e59a29842eb/borsapy-0.14.0-py3-none-any.whl", hash = "sha256:906f2cdb139e8c67217031cc61863faf812580786d880f79e6dedc28718c5c7b", size = 291894, upload-time = "2026-12-28T22:32:40.873Z" },
+    { url = "https://files.pythonhosted.org/packages/86/8e/da1b575a39b166295f5fb4b5786a267f99df767a3ab9d5a30bcaaf86e8a4/borsapy-0.15.0-py3-none-any.whl", hash = "sha256:71317a9e862f6c58b652e3c7af49904543e2132dc09c5394ba1eff89d419edf2", size = 296528, upload-time = "2026-12-29T06:13:11.609Z" },
 ]
 
 [[package]]
