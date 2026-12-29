@@ -5,19 +5,36 @@ Applied at tool boundaries in unified_mcp_server.py before payloads are
 returned to the LLM. Removes null fields, caps oversized series, and attaches
 truncation guidance. Never renames or restructures existing fields.
 """
+import math
 from typing import Any, Dict
 
 
+def _none_if_not_finite(value: Any) -> Any:
+    """NaN and infinity are how pandas spells "no value"; None is how we do.
+
+    Printed as `nan` they read as a measurement that came out strange. numpy floats
+    are covered because np.float64 is a float subclass.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def strip_nulls(payload: Any) -> Any:
-    """Recursively remove None-valued keys from dicts.
+    """Recursively remove None- and NaN-valued keys from dicts.
 
     List elements that are None are preserved (positional data may be
-    meaningful); empty lists/dicts are preserved (they signal 'no results').
+    meaningful), and a NaN element becomes None for the same reason; empty
+    lists/dicts are preserved (they signal 'no results').
     """
     if isinstance(payload, dict):
-        return {k: strip_nulls(v) for k, v in payload.items() if v is not None}
+        cleaned = {k: _none_if_not_finite(v) for k, v in payload.items()}
+        return {k: strip_nulls(v) for k, v in cleaned.items() if v is not None}
     if isinstance(payload, list):
-        return [strip_nulls(item) if isinstance(item, (dict, list)) else item for item in payload]
+        return [
+            strip_nulls(item) if isinstance(item, (dict, list)) else _none_if_not_finite(item)
+            for item in payload
+        ]
     return payload
 
 
@@ -94,7 +111,7 @@ def downsample_ohlcv(payload: Dict[str, Any], max_points: int = 300) -> Dict[str
     _attach_meta(
         payload,
         f"Series downsampled from {original_len} to {len(sampled)} points "
-        f"(every {stride}th point; the most recent point is exact). For full "
+        f"(one point in every {stride}; the most recent point is exact). For full "
         "resolution, request a shorter date range or a coarser interval.",
     )
     return payload

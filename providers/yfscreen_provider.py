@@ -12,6 +12,8 @@ from enum import Enum
 import yfscreen as yfs
 import pandas as pd
 
+from providers.blocking import run_blocking
+
 logger = logging.getLogger(__name__)
 
 
@@ -312,11 +314,7 @@ class YFScreenProvider:
             "percentchange"
         ],
         "performance": [
-            "fiftytwowkpercentchange",
-            "onemonthpercentchange",
-            "threemonthpercentchange",
-            "sixmonthpercentchange",
-            "oneyearpercentchange"
+            "fiftytwowkpercentchange"
         ],
         "fundamentals": [
             "epsgrowth.lasttwelvemonths",
@@ -443,6 +441,76 @@ class YFScreenProvider:
         self._data_filters_cache: Optional[pd.DataFrame] = None
         self._cache_time: Optional[datetime] = None
 
+    @staticmethod
+    def _check_filters(filters: Any, security_type: str) -> None:
+        """Name the bad field; yfscreen itself only says "invalid field(s)"."""
+        table = yfs.data_filters
+        known = set(table[table["sec_type"] == security_type]["field"])
+        mapped = set(YFScreenProvider.EQUITY_TO_ETF_FIELD_MAP) if security_type != "equity" else set()
+        for item in filters:
+            try:
+                op, (field, *values) = item
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"Malformed filter {item!r}. Write each as [operator, [field, value]], "
+                    'e.g. [["gt", ["intradaymarketcap", 10000000000]]]'
+                ) from None
+            if op not in ("eq", "gt", "lt", "btwn") or not values:
+                raise ValueError(f"Malformed filter {item!r}: operators are eq, gt, lt, btwn")
+            if field not in known | mapped:
+                raise ValueError(
+                    f"Unknown {security_type} filter field '{field}'. "
+                    "Call screen_securities with help=True for the fields that exist."
+                )
+
+    # Yahoo sorts by size unless told otherwise, which turned "top gainers" into "the
+    # largest companies that happen to be up more than 5%".
+    PRESET_SORT = {
+        "top_gainers": ("percentchange", "DESC"),
+        "top_losers": ("percentchange", "ASC"),
+        "most_active": ("dayvolume", "DESC"),
+        "high_volume": ("dayvolume", "DESC"),
+        "momentum": ("fiftytwowkpercentchange", "DESC"),
+        "high_dividend_yield": ("dividendyield", "DESC"),
+        "low_pe": ("lastclosepriceearnings.lasttwelvemonths", "ASC"),
+        "top_performing_etfs": ("fiftytwowkpercentchange", "DESC"),
+        "top_performing_funds": ("fiftytwowkpercentchange", "DESC"),
+        "low_expense_etfs": ("annualreportnetexpenseratio", "ASC"),
+    }
+
+    def _sort_for(self, preset: Optional[str], security_type: str) -> tuple:
+        default = {
+            "equity": "intradaymarketcap", "etf": "fundnetassets", "mutualfund": "fundnetassets",
+        }.get(security_type, "percentchange")
+        return self.PRESET_SORT.get(preset, (default, "DESC"))
+
+    @staticmethod
+    def _fetch(security_type: str, filters: List[Any], size: int, sort: tuple) -> tuple:
+        """(rows, total matches). Raises where yfscreen's own get_data() goes quiet.
+
+        That one swallows every failure into an empty frame, so a rejected filter and a
+        blocked request both answered "no security matches".
+        """
+        payload = yfs.create_payload(
+            security_type, yfs.create_query(filters), size=min(size, 250),
+            sort_field=sort[0], sort_type=sort[1],
+        )
+        session = yfs.get_session()
+        response = session["handle"].post(
+            "https://query1.finance.yahoo.com/v1/finance/screener",
+            params={"crumb": session["crumb"], "lang": "en-US", "region": "US",
+                    "formatted": "true", "corsDomain": "finance.yahoo.com"},
+            json=payload, timeout=20,
+        )
+        try:
+            finance = response.json()["finance"]
+        except (ValueError, KeyError):
+            raise RuntimeError(f"Yahoo screener answered HTTP {response.status_code}") from None
+        if finance.get("error"):
+            raise ValueError(f"Yahoo screener: {finance['error'].get('description')}")
+        result = (finance.get("result") or [{}])[0]
+        return pd.json_normalize(result.get("quotes") or []), result.get("total") or 0
+
     async def get_available_filters(self) -> Dict[str, Any]:
         """
         Get available filter fields from yfscreen.
@@ -524,6 +592,7 @@ class YFScreenProvider:
             valid_types = ["equity", "etf", "mutualfund", "index", "future"]
             if security_type not in valid_types:
                 raise ValueError(f"Invalid security_type. Must be one of: {valid_types}")
+            self._check_filters(filters, security_type)
 
             # Convert filter fields and ensure region=us is present for all security types
             if filters:
@@ -532,18 +601,9 @@ class YFScreenProvider:
             # Limit validation
             limit = min(limit, 250)
 
-            # Run screening in executor (yfscreen is synchronous)
-            loop = asyncio.get_event_loop()
-
-            def execute_screen():
-                query = yfs.create_query(filters)
-                payload = yfs.create_payload(security_type, query)
-                return yfs.get_data(payload)
-
-            data = await loop.run_in_executor(None, execute_screen)
-
-            # Process results
-            total_results = len(data) if data is not None else 0
+            data, total_results = await run_blocking(
+                self._fetch, security_type, filters, limit + offset, self._sort_for(preset, security_type)
+            )
             results = self._process_screening_results(data, limit, offset)
 
             return {
@@ -626,6 +686,15 @@ class YFScreenProvider:
                 return val
         return default
 
+    def _price_to_book(self, record: Dict[str, Any]) -> Optional[float]:
+        """Yahoo divides a USD price by the book value in the reporting currency, so a
+        foreign filer gets nonsense (ASML: 1204). Only same-currency figures are kept.
+        BRK-B is divided by the book value of a BRK-A share (0.001), hence the floor."""
+        value = self._safe_get(record, "priceToBook.raw")
+        if record.get("financialCurrency") != record.get("currency"):
+            return None
+        return None if value is not None and abs(value) < 0.01 else value
+
     def _format_security_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         """
         Format a single security record for output.
@@ -649,8 +718,11 @@ class YFScreenProvider:
             "pe_ratio": self._safe_get(record, "trailingPE.raw"),
             "forward_pe": self._safe_get(record, "forwardPE.raw"),
             "peg_ratio": self._safe_get(record, "pegRatio"),
-            "price_to_book": self._safe_get(record, "priceToBook.raw"),
+            "price_to_book": self._price_to_book(record),
             "dividend_yield": self._safe_get(record, "dividendYield.raw"),
+            "net_assets": self._safe_get(record, "netAssets.raw"),
+            "expense_ratio": self._safe_get(record, "netExpenseRatio.raw"),
+            "ytd_return": self._safe_get(record, "ytdReturn.raw"),
             "beta": self._safe_get(record, "beta"),
             "52w_change": self._safe_get(record, "fiftyTwoWeekChangePercent.raw"),
             "52w_high": self._safe_get(record, "fiftyTwoWeekHigh.raw"),
@@ -678,6 +750,23 @@ class YFScreenProvider:
             }
             for name, config in self.PRESET_FILTERS.items()
         ]
+
+    def documented_fields(self) -> List[Dict[str, Any]]:
+        """The curated fields with Yahoo's own names, per security type."""
+        table = yfs.data_filters
+        rows = []
+        for security_type, groups in (("equity", self.AVAILABLE_FILTERS), ("etf", self.ETF_FILTERS)):
+            known = table[table["sec_type"] == security_type].drop_duplicates("field").set_index("field")
+            for fields in groups.values():
+                rows.extend(
+                    {
+                        "field": field,
+                        "description": known.at[field, "name"],
+                        "security_type": "equity" if security_type == "equity" else "etf, mutualfund",
+                    }
+                    for field in fields if field in known.index
+                )
+        return rows
 
     def get_filter_documentation(self) -> Dict[str, Any]:
         """

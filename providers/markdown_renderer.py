@@ -37,13 +37,24 @@ def fmt_number(value: Any, key: str = "") -> str:
     return text or "0"
 
 
+def _rounded(value: Any, key: str = "") -> Any:
+    """The same precision inside a cell's JSON as outside it."""
+    if isinstance(value, dict):
+        return {k: _rounded(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rounded(v, key) for v in value]
+    if isinstance(value, float) and math.isfinite(value):
+        return float(fmt_number(value, key))
+    return value
+
+
 def _sanitize_cell(value: Any, key: str = "") -> str:
     """Cell-safe text: numbers via fmt_number, containers as compact JSON,
     tabs/newlines collapsed to spaces."""
     if value is None:
         return ""
     if isinstance(value, (dict, list)):
-        text = json.dumps(value, ensure_ascii=False, default=str)
+        text = json.dumps(_rounded(value), ensure_ascii=False, default=str)
     else:
         text = fmt_number(value, key)
     return text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
@@ -69,7 +80,8 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                 notes.extend(str(w) for w in nested_warnings)
             work["metadata"] = meta_copy
         body = _render_dict(work, level=2)
-        for note in notes:
+        # Batch tools report the same failure at the top level and in the metadata.
+        for note in dict.fromkeys(notes):
             body.append(f"> Not: {_sanitize_cell(note)}")
         text = "\n".join(body).strip()
         return text or EMPTY_RESULT_LINE

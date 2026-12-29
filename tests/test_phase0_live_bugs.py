@@ -9,6 +9,7 @@ worst failure mode for an LLM-facing tool: a confident, plausible lie.
 4. FX historical renders "rates: Sonuç bulunamadı." next to good data.
 """
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -127,7 +128,7 @@ def test_crypto_global_historical_forwards_the_window_as_unix_seconds():
     async def ohlc(product_id, start=None, end=None, granularity="ONE_HOUR"):
         seen["start"] = start
         seen["end"] = end
-        return SimpleNamespace(candles=[
+        return SimpleNamespace(error_message=None, candles=[
             SimpleNamespace(start="2026-01-02", open=1.0, high=2.0,
                             low=0.5, close=1.5, volume=10)
         ])
@@ -156,7 +157,7 @@ def test_coinbase_rows_come_back_ascending_like_every_other_market():
     that inconsistency on — data[-1] would silently mean the newest bar in one market
     and the oldest in the other. CLAUDE.md #6 already records this trap elsewhere."""
     async def ohlc(product_id, start=None, end=None, granularity="ONE_DAY"):
-        return SimpleNamespace(candles=[      # newest-first, as Coinbase really does
+        return SimpleNamespace(error_message=None, candles=[      # newest-first, as Coinbase really does
             SimpleNamespace(start=d, open=1.0, high=2.0, low=0.5, close=1.5, volume=1.0)
             for d in ("2026-07-10", "2026-07-08", "2026-07-06")
         ])
@@ -194,22 +195,32 @@ def test_crypto_volume_is_not_truncated_to_int():
     assert res["data"][0]["volume"] == pytest.approx(6.779)
 
 
-def test_coinbase_window_over_the_candle_cap_names_the_real_cause():
-    """Coinbase hard-caps at 350 candles, whatever the granularity (verified live:
-    350 -> OK, 351 -> HTTP 400). A 1-year daily request is 365, so it fails — and the
-    provider swallowed the 400 into an empty list, which the router then reported as
-    'no data'. The window is too wide; say so."""
+def test_a_coinbase_window_over_the_candle_cap_is_paged():
+    """Coinbase hard-caps at 350 candles (verified live: 350 -> OK, 351 -> HTTP 400), so a
+    1-year daily request always failed."""
+    asked = []
+
+    async def candles(product_id, start=None, end=None, granularity="ONE_HOUR"):
+        asked.append((int(start), int(end)))
+        return SimpleNamespace(error_message=None, candles=[
+            SimpleNamespace(start=datetime.fromtimestamp(int(start)), open=1.0, high=1.0, low=1.0,
+                            close=1.0, volume=1.0)])
+
     router = MarketRouter()
-    router._client = MagicMock()
+    router._client = SimpleNamespace(get_coinbase_ohlc=candles)
+    asyncio.run(router.get_historical_data("BTC-USD", MarketType.CRYPTO_GLOBAL, period="1y"))
 
-    with pytest.raises(Exception) as exc:
-        asyncio.run(router.get_historical_data(
-            "BTC-USD", MarketType.CRYPTO_GLOBAL, period="1y"))
+    asked.sort()
+    assert len(asked) == 2
+    assert all((end - start) / 86400 + 1 <= 350 for start, end in asked)
+    assert asked[1][0] - asked[0][1] == 1            # no candle falls between the two
 
-    msg = str(exc.value).lower()
-    assert "350" in msg or "candle" in msg, (
-        f"the error must name the real cause, not 'no data': {exc.value}"
-    )
+
+def test_crypto_windows_are_utc_days_and_max_is_not_a_default():
+    start, end = MarketRouter._resolve_window(None, "2026-01-01", "2026-01-02")
+    assert (start.isoformat(), end.isoformat()) \
+        == ("2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00")
+    assert MarketRouter._resolve_window("max", None, None)[0].year == 2013
 
 
 def test_historical_with_no_rows_raises_instead_of_empty_success():
@@ -220,7 +231,7 @@ def test_historical_with_no_rows_raises_instead_of_empty_success():
     that window" rather than "the fetch failed".
     """
     async def no_candles(product_id, start=None, end=None, granularity="ONE_HOUR"):
-        return SimpleNamespace(candles=[])
+        return SimpleNamespace(error_message=None, candles=[])
 
     router = MarketRouter()
     client = MagicMock()
@@ -315,7 +326,7 @@ def test_fx_historical_payload_omits_the_rates_key():
 
 def test_fx_current_payload_omits_the_historical_key():
     async def current(sym):
-        return SimpleNamespace(guncel_deger=43.1, varlik_adi=sym, degisim=0.1,
+        return SimpleNamespace(guncel_deger=43.1, birim="TRY", varlik_adi=sym, degisim=0.1,
                                degisim_yuzde=0.2, son_guncelleme=None)
 
     router = _router_with_client(get_dovizcom_guncel_kur=current)
@@ -350,7 +361,7 @@ def test_fx_current_with_no_rates_raises_instead_of_empty_success():
     and the router filtered the row away and shipped the husk.
     """
     async def no_quote(sym):
-        return SimpleNamespace(guncel_deger=None, varlik_adi=sym, degisim=None,
+        return SimpleNamespace(guncel_deger=None, birim="TRY", varlik_adi=sym, degisim=None,
                                degisim_yuzde=None, son_guncelleme=None)
 
     router = _router_with_client(get_dovizcom_guncel_kur=no_quote)
@@ -363,9 +374,9 @@ def test_fx_current_partial_failure_keeps_the_good_rows_and_warns():
     """A batch must not be all-or-nothing: one dead symbol should not kill the rest."""
     async def one_dead(sym):
         if sym == "gram-platin":
-            return SimpleNamespace(guncel_deger=None, varlik_adi=sym, degisim=None,
+            return SimpleNamespace(guncel_deger=None, birim="TRY", varlik_adi=sym, degisim=None,
                                    degisim_yuzde=None, son_guncelleme=None)
-        return SimpleNamespace(guncel_deger=43.1, varlik_adi=sym, degisim=0.1,
+        return SimpleNamespace(guncel_deger=43.1, birim="TRY", varlik_adi=sym, degisim=0.1,
                                degisim_yuzde=0.2, son_guncelleme=None)
 
     router = _router_with_client(get_dovizcom_guncel_kur=one_dead)

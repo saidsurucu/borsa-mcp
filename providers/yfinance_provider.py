@@ -65,47 +65,6 @@ class YahooFinanceProvider:
         """Returns the timezone for the specified market."""
         return MARKET_TIMEZONES.get(market.upper(), "UTC")
         
-    def _financial_statement_to_dict_list(self, df) -> List[Dict[str, Any]]:
-        """
-        Converts a yfinance financial statement DataFrame to a list of dicts.
-        This version robustly handles column types.
-        """
-        if df.empty:
-            return []
-        
-        df_copy = df.copy()
-
-        # Convert columns to strings, handling different types
-        new_columns = []
-        for col in df_copy.columns:
-            try:
-                if hasattr(col, 'strftime'):
-                    # It's a datetime-like object
-                    new_columns.append(col.strftime('%Y-%m-%d'))
-                elif isinstance(col, pd.Timestamp):
-                    # Pandas Timestamp
-                    new_columns.append(col.strftime('%Y-%m-%d'))
-                elif pd.api.types.is_datetime64_any_dtype(col):
-                    # It's a numpy datetime64
-                    new_columns.append(pd.Timestamp(col).strftime('%Y-%m-%d'))
-                else:
-                    # Convert to string for any other type
-                    new_columns.append(str(col))
-            except Exception as e:
-                logger.debug(f"Error converting column {col}: {e}")
-                new_columns.append(str(col))
-        
-        df_copy.columns = new_columns
-
-        # Reset the index to make the financial item names a column
-        df_reset = df_copy.reset_index()
-        
-        # Rename the 'index' column to something more descriptive
-        df_reset = df_reset.rename(columns={'index': 'Kalem'})
-        
-        # Convert the DataFrame to a list of dictionaries
-        return df_reset.to_dict(orient='records')
-
     @offloaded
     def get_sirket_bilgileri(self, ticker_kodu: str, market: str = "BIST") -> Dict[str, Any]:
         """Fetches company profile information from Yahoo Finance."""
@@ -128,41 +87,36 @@ class YahooFinanceProvider:
             logger.exception(f"Error fetching company info from yfinance for {ticker_kodu}")
             return {"error": str(e)}
 
-    @offloaded
-    def get_bilanco(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
-        """Fetches annual or quarterly balance sheet."""
-        try:
-            ticker = self._get_ticker(ticker_kodu, market=market)
-            data = ticker.quarterly_balance_sheet if period_type == 'quarterly' else ticker.balance_sheet
-            records = self._financial_statement_to_dict_list(data)
-            return {"tablo": records}
-        except Exception as e:
-            logger.exception(f"Error fetching balance sheet from yfinance for {ticker_kodu}")
-            return {"error": str(e)}
+    _STATEMENT_FRAMES = {
+        "balance": "balance_sheet", "income": "income_stmt", "cashflow": "cashflow",
+    }
 
     @offloaded
-    def get_kar_zarar(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
-        """Fetches annual or quarterly income statement (P/L)."""
-        try:
-            ticker = self._get_ticker(ticker_kodu, market=market)
-            data = ticker.quarterly_income_stmt if period_type == 'quarterly' else ticker.income_stmt
-            records = self._financial_statement_to_dict_list(data)
-            return {"tablo": records}
-        except Exception as e:
-            logger.exception(f"Error fetching income statement from yfinance for {ticker_kodu}")
-            return {"error": str(e)}
-    
-    @offloaded
-    def get_nakit_akisi(self, ticker_kodu: str, period_type: str, market: str = "BIST") -> Dict[str, Any]:
-        """Fetches annual or quarterly cash flow statement."""
-        try:
-            ticker = self._get_ticker(ticker_kodu, market=market)
-            data = ticker.quarterly_cashflow if period_type == 'quarterly' else ticker.cashflow
-            records = self._financial_statement_to_dict_list(data)
-            return {"tablo": records}
-        except Exception as e:
-            logger.exception(f"Error fetching cash flow statement from yfinance for {ticker_kodu}")
-            return {"error": str(e)}
+    def get_statements(
+        self, ticker_kodu: str, kinds: List[str], quarterly: bool, market: str = "BIST"
+    ) -> Dict[str, Any]:
+        """The requested statements, in the currency the company reports in.
+
+        That is not the currency its shares trade in: TSMC trades in USD and reports in
+        TWD, Turkish Airlines trades in TRY and reports to Yahoo in USD.
+        """
+        ticker = self._get_ticker(ticker_kodu, market=market)
+        statements = {}
+        for kind in kinds:
+            frame = getattr(ticker, ("quarterly_" if quarterly else "") + self._STATEMENT_FRAMES[kind])
+            if frame is None or frame.empty:
+                continue
+            columns = sorted(frame.columns, reverse=True)
+            data = {}
+            for item, row in frame[columns].iterrows():
+                values = [None if pd.isna(v) else float(v) for v in row]
+                if any(v is not None for v in values):
+                    data[str(item)] = values
+            statements[kind] = {
+                "periods": [pd.Timestamp(c).strftime("%Y-%m-%d") for c in columns], "data": data,
+            }
+        currency = ticker.info.get("financialCurrency") if statements else None
+        return {"currency": currency, "statements": statements}
 
     @offloaded
     def get_finansal_veri(
@@ -646,8 +600,9 @@ class YahooFinanceProvider:
 
             ticker = self._get_ticker(ticker_kodu, market=market)
             
-            # Get historical data for calculations (6 months to have enough data for 200-day SMA)
-            hist = ticker.history(period="6mo")
+            # SMA 200 needs 200 sessions, which is ten months. Split-adjusted like every
+            # other price this server gives, not dividend-adjusted.
+            hist = ticker.history(period="2y", auto_adjust=False).dropna(subset=["Close"])
             if hist.empty:
                 return {"error": f"Historical data not available for {ticker.ticker}"}
             
@@ -1941,6 +1896,8 @@ class YahooFinanceProvider:
             ticker = yf.Ticker(index_ticker)
             info = ticker.info
             hist = ticker.history(period="1y")
+            if index_ticker not in self.US_INDICES:
+                static_info = {"name": info.get("longName") or info.get("shortName") or index_ticker}
 
             current_price = info.get('regularMarketPrice') or info.get('previousClose')
             prev_close = info.get('previousClose')
@@ -1960,14 +1917,18 @@ class YahooFinanceProvider:
                 current_year = datetime.now().year
                 ytd_data = hist[hist.index >= f"{current_year}-01-01"]
                 if not ytd_data.empty:
-                    ytd_start = ytd_data['Close'].iloc[0]
+                    # Year-to-date runs from last year's final close, not from the
+                    # close of the first session, which would drop that day's move.
+                    before = hist[hist.index < f"{current_year}-01-01"]
+                    base = before if not before.empty else ytd_data
+                    ytd_start = base['Close'].iloc[-1 if not before.empty else 0]
                     ytd_return = ((end_price - ytd_start) / ytd_start) * 100
 
             return {
                 "ticker": index_ticker,
                 "name": static_info.get("name", info.get("shortName", index_ticker)),
                 "description": static_info.get("description", ""),
-                "category": static_info.get("category", "Unknown"),
+                "category": static_info.get("category"),
                 "approx_companies": static_info.get("approx_count", 0),
                 "current_price": float(current_price) if current_price else None,
                 "previous_close": float(prev_close) if prev_close else None,

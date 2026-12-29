@@ -136,6 +136,7 @@ class KriptoTrade(BaseModel):
     tid: Optional[str] = Field(None, description="Trade ID.")
     price: Optional[float] = Field(None, description="Trade price.")
     amount: Optional[float] = Field(None, description="Trade amount.")
+    side: Optional[str] = Field(None, description="Taker side: 'buy' or 'sell'.")
 
 class KriptoTradesSonucu(BaseModel):
     """Recent trades result."""

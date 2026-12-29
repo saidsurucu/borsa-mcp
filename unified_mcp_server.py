@@ -22,8 +22,9 @@ _mcp_types.jsonrpc_message_adapter.rebuild(force=True)
 import logging
 import os
 import ssl
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from zoneinfo import ZoneInfo
 
 import urllib3
 from fastmcp import FastMCP
@@ -95,7 +96,9 @@ ScreenPresetLiteral = Literal[
     "financial_sector", "energy_sector", "top_gainers", "top_losers",
     "most_active",
     "large_etfs", "top_performing_etfs", "low_expense_etfs",
-    "large_mutual_funds", "top_performing_funds"
+    "large_mutual_funds", "top_performing_funds",
+    "low_volume", "high_roe", "high_net_margin", "high_return", "high_upside",
+    "low_upside", "high_foreign_ownership", "buy_recommendation", "sell_recommendation",
 ]
 CalendarCountryLiteral = Literal["TR", "US", "EU", "DE", "GB", "JP", "CN"]
 # Only TR is served: the handler always calls BorsapyBondProvider, which is
@@ -253,7 +256,7 @@ async def search_symbol(
         examples=["Garanti", "AAPL", "Bitcoin"]
     )],
     market: Annotated[MarketLiteral, Field(
-        description="Target market: bist, us, crypto_tr, crypto_global, fund",
+        description="Target market: bist (stocks and indices), us, crypto, fx or fund",
         examples=["bist", "us", "fund"]
     )],
     limit: Annotated[int, Field(
@@ -269,14 +272,14 @@ async def search_symbol(
     Markets:
     - bist: 758 BIST companies (Istanbul Stock Exchange)
     - us: NYSE/NASDAQ stocks and ETFs
-    - crypto_tr: BtcTurk trading pairs (Turkish crypto)
-    - crypto_global: Coinbase trading pairs (Global crypto)
-    - fund: TEFAS Turkish mutual funds (836+ funds)
+    - crypto: BtcTurk (TRY/USDT) and Coinbase (USD) trading pairs
+    - fx: currencies, precious metals and commodities
+    - fund: TEFAS mutual and pension funds
 
     Examples:
     - search_symbol("Garanti", "bist") → GARAN
     - search_symbol("Apple", "us") → AAPL
-    - search_symbol("BTC", "crypto_tr") → BTCTRY, BTCUSDT
+    - search_symbol("BTC", "crypto") → BTCTRY, BTCUSDT, BTC-USD
     """
     logger.info(f"search_symbol: query='{query}', market='{market}'")
     try:
@@ -368,7 +371,7 @@ async def get_quote(
     Each market answers with what it actually has:
     - bist / us: price, change %, P/E, P/B, P/S, ROE, dividend yield, 52-week range, beta
     - fx: the current dealer quote (satış/ask side of the free-market rate)
-    - crypto_tr / crypto_global: last trade, bid/ask, 24h volume and change
+    - crypto: last trade, bid/ask, 24h volume and change
 
     For historical prices use get_historical_data. To compare what several assets did
     over the same window, use compare_assets.
@@ -377,7 +380,7 @@ async def get_quote(
     - get_quote("GARAN", "bist")
     - get_quote(["GARAN", "AKBNK", "THYAO"], "bist")
     - get_quote("gram-altin", "fx")
-    - get_quote("BTCTRY", "crypto_tr")
+    - get_quote("BTCTRY", "crypto")
     """
     logger.info(f"get_quote: symbol='{symbol}', market='{market}'")
     try:
@@ -491,7 +494,7 @@ async def get_technical_analysis(
         default=None
     )] = None,
     timeframe: Annotated[TimeframeLiteral, Field(
-        description="Analysis timeframe: 1d (daily), 1h (hourly), 4h, 1W (weekly)",
+        description="Candle length. Crypto only; stocks are always analysed on daily data.",
         default="1d"
     )] = "1d",
     include_pivots: Annotated[bool, Field(
@@ -501,51 +504,39 @@ async def get_technical_analysis(
 ) -> str:
     """
     Get technical analysis with indicators and signals:
-    - Moving averages: SMA/EMA 5, 10, 20, 50, 200
-    - Oscillators: RSI 14, MACD, Stochastic
-    - Bands: Bollinger Bands, ATR
-    - Signals: Trend direction, RSI signal, MACD signal
+    - Moving averages: SMA 5, 10, 20, 50, 200 and EMA 12, 26
+    - Oscillators: RSI 14, MACD (line, signal, histogram)
+    - Bands: Bollinger (20 periods, 2 standard deviations)
+    - Signals: trend (price against SMA 20 and 50), RSI, MACD and Bollinger readings
     - Pivot points (include_pivots=True): PP, R1-R3, S1-S3, nearest level, distance %
 
     Examples:
     - get_technical_analysis("GARAN", "bist") → BIST stock technicals
     - get_technical_analysis("GARAN", "bist", include_pivots=True) → with support/resistance
-    - get_technical_analysis("BTCTRY", "crypto_tr") → BtcTurk crypto technicals
+    - get_technical_analysis("BTCTRY", "crypto") → BtcTurk crypto technicals
     """
     logger.info(f"get_technical_analysis: symbol='{symbol}', market='{market}'")
     try:
         resolved = resolve_market(market, symbol, exchange)
         symbols = symbol if isinstance(symbol, list) else [symbol]
-
+        # Pivots are an indicator; they are opt-in so the default response stays small.
+        pivots = include_pivots and market in ("bist", "us")
         if len(symbols) > 1:
-            return shape(await market_router.get_technical_analysis_multi(
-                symbols, resolved, timeframe
-            ))
-
-        result = await market_router.get_technical_analysis(symbols[0], resolved, timeframe)
+            result = await market_router.get_technical_analysis_multi(
+                symbols, resolved, timeframe, include_pivots=pivots
+            )
+        else:
+            result = await market_router.get_technical_analysis(
+                symbols[0], resolved, timeframe, include_pivots=pivots
+            )
+        if include_pivots and not pivots:
+            result.setdefault("warnings", []).append(
+                f"include_pivots is not supported for market '{market}'; "
+                "pivot points are computed for bist and us only."
+            )
         warning = timeframe_warning(market, timeframe)
         if warning:
             result.setdefault("warnings", []).append(warning)
-
-        if include_pivots:
-            # Pivots are an indicator; a separate tool for them was a historical
-            # accident. They are opt-in so the default response stays small.
-            if market not in ("bist", "us"):
-                result.setdefault("warnings", []).append(
-                    f"include_pivots is not supported for market '{market}'; "
-                    "pivot points are computed for bist and us only."
-                )
-            else:
-                pivots = await market_router.get_pivot_points(symbols[0], resolved)
-                if pivots.get("error"):
-                    result.setdefault("warnings", []).append(
-                        f"Pivot points are unavailable: {pivots['error']}"
-                    )
-                else:
-                    result["pivots"] = {
-                        k: v for k, v in pivots.items() if k not in ("metadata", "error")
-                    }
-
         return shape(result)
     except Exception as e:
         logger.exception(f"Error in get_technical_analysis for '{symbol}'")
@@ -652,7 +643,7 @@ async def get_financial_statements(
         default="annual"
     )] = "annual",
     last_n: Annotated[Optional[int], Field(
-        description="Number of periods to fetch (BIST only). Default 5 (returns ~4 recent quarters or ~4 years). Use 20 for ~5 years of quarterly data, 40 for max. IMPORTANT: If user asks for older data (e.g. '2023 Q2' or 'last 3 years'), increase last_n accordingly.",
+        description="Number of reported periods, newest first (BIST only). Default 5; 20 covers five years of quarters. Raise it when the user asks about an older period, e.g. '2023 Q2'.",
         default=None,
         ge=1,
         le=40,
@@ -665,11 +656,12 @@ async def get_financial_statements(
     - Income Statement: Revenue, costs, net income
     - Cash Flow: Operating, investing, financing activities
 
-    BIST uses borsapy (primary) with Yahoo Finance fallback.
-    US uses Yahoo Finance directly.
+    BIST comes from İş Yatırım (Yahoo Finance if that fails), US from Yahoo Finance.
+    `currency` is the reporting currency, which for a foreign issuer is not the currency
+    its shares trade in (TSM reports in TWD).
 
-    IMPORTANT: Default returns only ~4 most recent periods. If user asks for older data
-    (e.g. "2023 financials", "last 3 years quarterly"), set last_n=20 or higher.
+    BIST quarterly income and cash-flow figures are cumulative from January: Q3 covers nine
+    months. Lines that are zero in every period are omitted.
 
     Examples:
     - get_financial_statements("SASA", "bist", "balance", "annual")
@@ -712,11 +704,14 @@ async def get_financial_ratios(
     """
     Get financial ratios and analysis:
 
-    - valuation: P/E, P/B, EV/EBITDA, EV/Sales
+    - valuation: P/E, P/B, EV/EBITDA, EV/Sales (US also forward P/E, P/S and PEG)
     - buffett: Owner Earnings, OE Yield, DCF, Safety Margin, Buffett Score
     - core_health: ROE, ROIC, Debt Ratios, FCF Margin, Earnings Quality
     - advanced: Altman Z-Score, Real Growth (inflation-adjusted)
     - comprehensive: All metrics combined
+
+    Income and cash-flow inputs are trailing twelve months. Measures that do not apply to
+    banks and insurers (Altman Z, owner earnings, debt ratios) are left out for them.
 
     Examples:
     - get_financial_ratios("GARAN", "bist", "buffett")
@@ -756,7 +751,7 @@ async def get_corporate_actions(
         examples=["bist", "us"]
     )] = "bist",
     year: Annotated[Optional[int], Field(
-        description="Filter capital increases by year (BIST only)",
+        description="Keep only the actions of this year",
         default=None,
         ge=2000,
         le=2030
@@ -768,7 +763,7 @@ async def get_corporate_actions(
     Both markets:
     - dividends: per-share cash amounts with ex-dates
     - stock_splits: date and ratio
-    - current_yield, annual_dividend, ex_dividend_date, payout_ratio
+    - current_yield and annual_dividend, plus ex_dividend_date and payout_ratio where published
 
     BIST also:
     - capital_increases: bedelli (rights), bedelsiz (bonus), IPO, capital before/after
@@ -780,7 +775,7 @@ async def get_corporate_actions(
     Examples:
     - get_corporate_actions("GARAN") → BIST dividends, splits and capital increases
     - get_corporate_actions("KO", "us") → US dividends and splits
-    - get_corporate_actions("THYAO", year=2024) → 2024 capital increases only
+    - get_corporate_actions("THYAO", year=2024) → 2024 actions only
     """
     logger.info(f"get_corporate_actions: symbol='{symbol}', market='{market}'")
     try:
@@ -863,7 +858,7 @@ async def get_news(
 @app.tool(
     name="screen_securities",
     title="Stock Screener",
-    description="Screen stocks/ETFs with 24 presets (value, growth, dividend, sector) or custom filters.",
+    description="Screen BIST stocks, or US stocks, ETFs and mutual funds, with a preset (value, growth, dividend, sector...) or custom filters.",
     tags={"stocks", "screener"},
     output_schema=None,
     annotations={"readOnlyHint": True, "openWorldHint": True}
@@ -874,15 +869,15 @@ async def screen_securities(
         examples=["bist", "us"]
     )],
     preset: Annotated[Optional[ScreenPresetLiteral], Field(
-        description="Preset screen: value_stocks, growth_stocks, dividend_stocks, large_cap, tech_sector, top_gainers, etc.",
+        description="Preset screen. Most work in both markets; the ETF and mutual-fund presets, growth_stocks, undervalued and healthcare_sector are US only; low_volume, high_roe, high_net_margin, high_return, high_upside, low_upside, high_foreign_ownership, buy_recommendation and sell_recommendation are BIST only.",
         default=None
     )] = None,
     security_type: Annotated[Optional[SecurityTypeLiteral], Field(
-        description="Security type for US: equity, etf, mutualfund (default: equity)",
+        description="US only: equity (default), etf, mutualfund, index or future. A preset sets its own.",
         default=None
     )] = None,
     custom_filters: Annotated[Optional[List[Any]], Field(
-        description="Custom filters as list: [[\"eq\", [\"sector\", \"Technology\"]], [\"gt\", [\"intradaymarketcap\", 10000000000]]]",
+        description="List of [operator, [field, value]] with operators eq, gt, lt, btwn; all must hold. US: [[\"eq\", [\"sector\", \"Technology\"]], [\"gt\", [\"intradaymarketcap\", 10000000000]]]. BIST: [[\"lt\", [\"pe\", 10]], [\"eq\", [\"index\", \"XU100\"]]]. The two markets name fields differently; help=True lists them.",
         default=None
     )] = None,
     limit: Annotated[int, Field(
@@ -897,7 +892,7 @@ async def screen_securities(
     )] = False
 ) -> str:
     """
-    Screen securities with 24 presets or custom filters.
+    Screen securities with a preset or custom filters.
 
     Presets:
     - Value: value_stocks, undervalued, low_pe
@@ -906,14 +901,17 @@ async def screen_securities(
     - Size: large_cap, mid_cap, small_cap, blue_chip
     - Sectors: tech_sector, healthcare_sector, financial_sector, energy_sector
     - Daily: top_gainers, top_losers, high_volume
-    - ETF: large_etfs, top_performing_etfs, low_expense_etfs
-    - Funds: large_mutual_funds, top_performing_funds
+    - US ETF: large_etfs, top_performing_etfs, low_expense_etfs
+    - US funds: large_mutual_funds, top_performing_funds
+    - BIST: high_roe, high_net_margin, high_return, high_upside, low_upside, low_volume,
+      high_foreign_ownership, buy_recommendation, sell_recommendation
 
     help=True documents the presets and filters for the market you name, so you do not
     have to guess which vocabulary applies.
 
     Examples:
     - screen_securities("us", preset="tech_sector")
+    - screen_securities("bist", preset="high_dividend_yield")
     - screen_securities("bist", help=True)
     """
     if help:
@@ -1120,107 +1118,67 @@ async def get_economic_calendar(
         description="Country filter: TR, US, EU, DE, GB, JP, CN",
         default=None
     )] = None,
-    importance: Annotated[Optional[Literal["high", "medium", "low"]], Field(
-        description="Importance filter",
-        default=None
-    )] = None,
-    period: Annotated[str, Field(
-        description="Period: today, this_week, next_week",
+    importance: Annotated[Literal["high", "medium", "low"], Field(
+        description="Lowest importance to include: high (default), medium (medium and high), low (everything)",
+        default="high"
+    )] = "high",
+    period: Annotated[Literal["today", "this_week", "next_week", "this_month"], Field(
+        description="today, this_week (Monday-Sunday, including results already published), next_week, this_month. The source covers the current month.",
         default="this_week"
     )] = "this_week"
 ) -> str:
     """
-    Get economic calendar events via borsapy.
+    Get economic calendar events: release time (Europe/Istanbul), actual, forecast, previous.
 
-    Covers 7 countries: TR, US, EU, DE, GB, JP, CN
+    Covers 7 countries: TR, US, EU, DE, GB, JP, CN. Event names are in Turkish.
 
-    Event types: Unemployment, inflation, PMI, trade data, economic surveys
+    Event types: Unemployment, inflation, PMI, trade data, rate decisions, surveys
 
     Examples:
-    - get_economic_calendar() → This week's global events
-    - get_economic_calendar("US", "high") → US high-importance events
+    - get_economic_calendar() → This week's high-importance events, all 7 countries
+    - get_economic_calendar("US", "medium") → US medium- and high-importance events
     - get_economic_calendar("TR", period="today")
     """
     logger.info(f"get_economic_calendar: country='{country}', importance='{importance}'")
     try:
         from providers.borsapy_calendar_provider import BorsapyCalendarProvider
-        from datetime import timedelta
-        provider = BorsapyCalendarProvider()
 
-        # Convert period to start/end dates
-        today = datetime.now()
-        if period == "today":
-            start_date = today.strftime("%Y-%m-%d")
-            end_date = today.strftime("%Y-%m-%d")
-        elif period == "this_week":
-            start_date = today.strftime("%Y-%m-%d")
-            end_date = (today + timedelta(days=7)).strftime("%Y-%m-%d")
-        elif period == "next_week":
-            start_date = (today + timedelta(days=7)).strftime("%Y-%m-%d")
-            end_date = (today + timedelta(days=14)).strftime("%Y-%m-%d")
-        else:
-            start_date = today.strftime("%Y-%m-%d")
-            end_date = (today + timedelta(days=7)).strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("Europe/Istanbul")).date()
+        monday = today - timedelta(days=today.weekday())
+        next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+        start, end = {
+            "today": (today, today),
+            "this_week": (monday, monday + timedelta(days=6)),
+            "next_week": (monday + timedelta(days=7), monday + timedelta(days=13)),
+            "this_month": (today.replace(day=1), next_month - timedelta(days=1)),
+        }[period]
+        result = await BorsapyCalendarProvider().get_events(start, end, country, importance)
+        events, (first, last) = result["events"], result["covers"]
 
-        high_importance_only = importance == "high" if importance else True
-        result = await provider.get_economic_calendar(start_date, end_date, high_importance_only, country)
-
-        # Convert Pydantic result to dict and return raw dict
-        events = []
-        if result:
-            # Handle both Pydantic model and dict responses
-            economic_events = result.economic_events if hasattr(result, 'economic_events') else result.get('economic_events', [])
-            for day_event in (economic_events or []):
-                # Handle both Pydantic and dict
-                day_date = day_event.date if hasattr(day_event, 'date') else day_event.get('date')
-                day_events = day_event.events if hasattr(day_event, 'events') else day_event.get('events', [])
-                for e in (day_events or []):
-                    if hasattr(e, 'event_time'):
-                        events.append({
-                            "date": day_date,
-                            "time": e.event_time,
-                            "country": e.country_code,
-                            "event": e.event_name,
-                            "importance": e.importance,
-                            "actual": e.actual,
-                            "forecast": e.forecast,
-                            "previous": e.prior
-                        })
-                    else:
-                        events.append({
-                            "date": day_date,
-                            "time": e.get('event_time'),
-                            "country": e.get('country_code'),
-                            "event": e.get('event_name'),
-                            "importance": e.get('importance'),
-                            "actual": e.get('actual'),
-                            "forecast": e.get('forecast'),
-                            "previous": e.get('prior')
-                        })
-
-        payload = {
+        notes = []
+        if result["less_important"]:
+            notes.append(
+                f"{result['less_important']} events below importance='{importance}' are not "
+                "shown; pass importance='low' to include them."
+            )
+        if not events and not result["less_important"]:
+            notes.append(f"The calendar lists no event for {country or 'these countries'} in this window.")
+        if start.isoformat() < first or end.isoformat() > last:
+            notes.append(f"The source currently covers {first} to {last}; nothing outside it is included.")
+        return shape({
             "metadata": {
                 "market": "fx",
                 "symbols": ["calendar"],
-                "source": "borsapy",
-                "timestamp": datetime.now().isoformat()
+                "source": "doviz.com",
+                "timestamp": datetime.now().isoformat(),
             },
-            "events": events,
             "period": period,
-            "country_filter": country
-        }
-
-        # An empty list reads as "nothing is scheduled", which is a far stronger claim
-        # than "nothing came back". Say which one this is.
-        if not events:
-            payload["warnings"] = [
-                "No events returned. This may be a data-source problem rather than a "
-                "genuinely empty calendar, so do not report it as 'no events scheduled'. "
-                "Note that importance defaults to 'high': pass importance='low' to widen "
-                "the search before concluding anything."
-            ]
-
-        return shape(payload)
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "country_filter": country,
+            "events": events,
+            "warnings": notes,
+        })
     except Exception as e:
         logger.exception("Error in get_economic_calendar")
         raise classify_tool_error(e, "Economic calendar fetch") from e
@@ -1311,7 +1269,7 @@ async def get_fund_data(
     symbol: Annotated[Optional[Union[str, List[str]]], Field(
         description="Single fund code or list of fund codes for comparison (max 10). Not needed when data_type='regulations'.",
         default=None,
-        examples=["TPC", ["TPC", "TI2", "NMG"]]
+        examples=["TPC", ["TPC", "TI2", "AFT"]]
     )] = None,
     data_type: Annotated[Literal["fund", "regulations"], Field(
         description="'fund' (default) returns fund data. 'regulations' returns the Turkish investment fund regulations (CMB rules) and needs no symbol.",
@@ -1322,7 +1280,7 @@ async def get_fund_data(
         default=False
     )] = False,
     include_performance: Annotated[bool, Field(
-        description="Include historical performance data (single fund only)",
+        description="Include performance_history, the fund's price series (single fund only): the start_date/end_date window, or the last year",
         default=False
     )] = False,
     compare_mode: Annotated[bool, Field(
@@ -1395,7 +1353,9 @@ async def get_fund_data(
 
         # Comparison mode - multiple funds
         if is_multi or compare_mode:
-            result = await market_router.compare_funds(symbol_list)
+            result = await market_router.compare_funds(
+                symbol_list, start_date=start_date, end_date=end_date
+            )
             warning = fund_flags_warning(True, include_portfolio, include_performance)
             if warning:
                 result.setdefault("warnings", []).append(warning)
@@ -1436,7 +1396,7 @@ async def screen_funds(
         description="Minimum 1-year return (%)",
         examples=[20.0, 50.0]
     )] = None,
-    sort_by: Annotated[Literal["return_1m", "return_3m", "return_6m", "return_1y", "return_3y", "weekly_return"], Field(
+    sort_by: Annotated[Literal["weekly_return", "return_1m", "return_3m", "return_6m", "return_ytd", "return_1y", "return_3y"], Field(
         description="Sort results by this return period",
         examples=["return_1y", "weekly_return"]
     )] = "return_1y",
@@ -1449,149 +1409,21 @@ async def screen_funds(
     """
     Screen Turkish mutual funds (TEFAS) with filtering and sorting.
 
-    Features:
-    - Filter by fund type (Investment vs Pension)
-    - Filter by category (Para Piyasası, Değişken, Hisse Senedi, etc.)
-    - Filter by minimum returns
-    - Sort by any return period including weekly
-    - Calculates weekly return (5 business days) for all funds
+    Every fund is ranked, then the top `limit` are returned with size, investor count and
+    daily return. total_count is how many funds met the filters. Closed funds are left out;
+    traded_on_tefas=False marks funds sold only by their founder or to qualified investors.
 
     Examples:
     - screen_funds() → Top 20 funds by 1-year return
     - screen_funds(category="Para Piyasası", sort_by="weekly_return") → Money market funds by weekly return
     - screen_funds(min_return_1y=50, limit=10) → Top 10 funds with >50% yearly return
     """
-    import asyncio
-    import borsapy as bp
-    from datetime import datetime, timedelta
-
     logger.info(f"screen_funds: type={fund_type}, category={category}, sort_by={sort_by}")
-
-    # borsapy/TEFAS calls are synchronous and network-bound; offload them so they
-    # don't block the event loop and run the per-fund fan-out concurrently.
-    loop = asyncio.get_event_loop()
-    # TEFAS detail fetches go through borsapy's shared HTTP session; keep the
-    # fan-out bounded so we don't trip its rate limits (higher values cause
-    # read timeouts and dropped funds). 8 is complete and reliable in practice.
-    enrich_sema = asyncio.Semaphore(8)
-
-    # Return fields already present in the borsapy screen_funds dataframe. When the
-    # caller sorts by one of these and applies no category filter, we can rank on
-    # the dataframe up front and only enrich a small buffer instead of every fund.
-    DF_SORT_FIELDS = {"return_1m", "return_3m", "return_6m", "return_1y", "return_3y"}
-
-    async def _enrich(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        fund_code = row.get('fund_code')
-        if not fund_code:
-            return None
-        async with enrich_sema:
-            try:
-                fund = await loop.run_in_executor(None, bp.Fund, fund_code)
-                info = await loop.run_in_executor(None, lambda: fund.info)
-            except Exception as e:
-                logger.debug(f"Error getting fund {fund_code}: {e}")
-                return None
-        fund_category = info.get('category', '')
-        if category and category.lower() not in fund_category.lower():
-            return None
-        return {
-            "code": fund_code,
-            "name": info.get('name', row.get('name', '')),
-            "category": fund_category,
-            "daily_return": info.get('daily_return'),
-            "return_1m": info.get('return_1m') or row.get('return_1m'),
-            "return_3m": info.get('return_3m') or row.get('return_3m'),
-            "return_6m": info.get('return_6m') or row.get('return_6m'),
-            "return_1y": info.get('return_1y') or row.get('return_1y'),
-            "return_3y": info.get('return_3y') or row.get('return_3y'),
-            "fund_size": info.get('fund_size'),
-            "investor_count": info.get('investor_count'),
-            "_fund": fund,  # Keep reference for weekly calc
-        }
-
-    async def _weekly_return(candidate: Dict[str, Any]) -> Dict[str, Any]:
-        fund = candidate.pop('_fund', None)
-        weekly_return = None
-        if fund:
-            async with enrich_sema:
-                try:
-                    start = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')
-                    hist = await loop.run_in_executor(None, lambda: fund.history(start=start))
-                    if hist is not None and len(hist) >= 2:
-                        first_price = hist['Price'].iloc[0]
-                        last_price = hist['Price'].iloc[-1]
-                        weekly_return = round(((last_price / first_price) - 1) * 100, 4)
-                except Exception:
-                    pass
-        candidate['weekly_return'] = weekly_return
-        return candidate
-
     try:
-        # Get base fund list from borsapy
-        df = await loop.run_in_executor(None, lambda: bp.screen_funds(
-            fund_type=fund_type,
-            min_return_1m=min_return_1m,
-            min_return_1y=min_return_1y,
-            limit=500  # Get all funds to cover all categories (Para Piyasası, etc.)
+        return shape(await market_router.screen_funds(
+            fund_type=fund_type, category=category, min_return_1m=min_return_1m,
+            min_return_1y=min_return_1y, sort_by=sort_by, limit=limit,
         ))
-
-        if df is None or len(df) == 0:
-            return shape({
-                "metadata": {"source": "borsapy", "timestamp": datetime.now().isoformat()},
-                "funds": [],
-                "total_count": 0
-            })
-
-        rows = [dict(row) for _, row in df.iterrows() if row.get('fund_code')]
-
-        # When ranking by a dataframe field with no category filter, sort up front
-        # and only enrich a buffer of the top funds — this avoids fetching detailed
-        # info for every fund (the dominant cost). Category filtering and
-        # weekly_return sorting still require scanning the full list.
-        if not category and sort_by in DF_SORT_FIELDS:
-            rows.sort(key=lambda r: (r.get(sort_by) if r.get(sort_by) is not None else -999999), reverse=True)
-            rows = rows[:limit * 2]
-
-        # Step 1: Enrich (and category-filter) funds concurrently with bounded fan-out.
-        enriched = await asyncio.gather(*(_enrich(row) for row in rows))
-        candidates = [c for c in enriched if c is not None]
-
-        # Step 2: Calculate weekly return.
-        # When sorting by weekly_return it is the sort key, so it must be computed
-        # for every candidate. Otherwise the final ranking is already fixed by the
-        # dataframe field, so weekly is only a display value — compute it just for
-        # the funds we actually return to avoid extra network calls.
-        if sort_by != "weekly_return":
-            candidates.sort(key=lambda x: x.get(sort_by) or -999999, reverse=True)
-            to_process = candidates[:limit]
-        else:
-            to_process = candidates
-
-        funds = list(await asyncio.gather(*(_weekly_return(c) for c in to_process)))
-
-        # Drop any lingering fund references for candidates we didn't process.
-        for c in candidates:
-            c.pop('_fund', None)
-
-        # Sort by requested field
-        if sort_by and funds:
-            funds.sort(key=lambda x: x.get(sort_by) or -999999, reverse=True)
-
-        # Apply limit
-        funds = funds[:limit]
-
-        return shape({
-            "metadata": {
-                "source": "borsapy",
-                "timestamp": datetime.now().isoformat(),
-                "fund_type": fund_type,
-                "category_filter": category,
-                "sort_by": sort_by
-            },
-            "funds": funds,
-            "total_count": len(funds)
-        })
-
     except Exception as e:
         logger.exception("Error in screen_funds")
         raise classify_tool_error(e, "Fund screening") from e
@@ -1611,8 +1443,8 @@ async def screen_funds(
 )
 async def get_index_data(
     code: Annotated[str, Field(
-        description="Index code (e.g., XU100, XU030, XBANK, SPY, QQQ)",
-        pattern=r"^[A-Za-z0-9.\-]{1,20}$",
+        description="Index code: XU100, XU030, XBANK for bist; ^GSPC, ^IXIC or a tracking ETF such as SPY for us",
+        pattern=r"^\^?[A-Za-z0-9.\-]{1,20}$",
         examples=["XU100", "XU030", "XBANK", "SPY"]
     )],
     market: Annotated[StockMarketLiteral, Field(
@@ -1804,11 +1636,11 @@ EvdsFormulaLiteral = Literal[
     name="get_evds_data",
     title="TCMB EVDS Macro Data System",
     description=(
-        "MACRO: TCMB EVDS - 145 categories, tens of thousands of macro series "
+        "MACRO: TCMB EVDS - 160+ categories, tens of thousands of macro series "
         "(rates, FX, balance of payments, inflation, expectation surveys). "
         "Use action to browse catalog, search, fetch series, or access dashboards. "
-        "Catalog and search work without a key; data fetch (series, multi_series, "
-        "datagroup_data) requires EVDS_API_KEY env var (free at https://evds3.tcmb.gov.tr). "
+        "Only the data actions (series, multi_series, datagroup_data) need the server's "
+        "EVDS_API_KEY; catalog, search and dashboards do not. "
         "Required params by action: datagroups→category_id; series_list/datagroup_data→"
         "datagroup_code; search/search_server→keyword; series/series_info→series_code; "
         "multi_series→series_codes; dashboard→dashboard_name or dashboard_id."
@@ -1820,9 +1652,10 @@ EvdsFormulaLiteral = Literal[
 async def get_evds_data(
     action: Annotated[EvdsActionLiteral, Field(
         description=(
-            "EVDS operation. No key: categories, datagroups, series_list, search, "
-            "search_server, series_info, dashboards. Key required: series, "
-            "multi_series, datagroup_data, dashboard."
+            "EVDS operation. Browse: categories > datagroups > series_list. Find: search "
+            "(datagroups and series), search_server (also report pages), series_info. "
+            "Curated panels: dashboards, dashboard (their charts and series codes). "
+            "Data: series, multi_series, datagroup_data."
         ),
         examples=["categories", "search", "series", "datagroup_data"]
     )],
@@ -1837,22 +1670,22 @@ async def get_evds_data(
         examples=["bie_dkdovizgn", "bie_dkdovytl"]
     )] = None,
     keyword: Annotated[Optional[str], Field(
-        description="Search keyword for action='search' or 'search_server'.",
+        description="Search keyword for action='search' or 'search_server', Turkish or English. One word works best; phrases must match exactly.",
         default=None,
-        examples=["dollar", "inflation", "deposit rate", "dolar"]
+        examples=["dollar", "inflation", "dolar", "mevduat"]
     )] = None,
     scope: Annotated[Optional[Literal["all", "datagroups", "series"]], Field(
-        description="Scope filter for client-side search (action='search').",
+        description="What action='search' looks for: datagroups, series or both.",
         default="all"
     )] = "all",
     lang: Annotated[Optional[Literal["TR", "EN"]], Field(
-        description="Language for client-side search titles (TR or EN).",
+        description="Language of the datagroup titles matched by action='search' (TR or EN).",
         default="TR"
     )] = "TR",
     series_code: Annotated[Optional[str], Field(
         description="EVDS series code for action='series' or 'series_info'.",
         default=None,
-        examples=["TP.DK.USD.A.YTL", "TP.FG.J0", "TP.APIFON4"]
+        examples=["TP.DK.USD.A.YTL", "TP.TUKFIY2025.GENEL", "TP.APIFON4"]
     )] = None,
     series_codes: Annotated[Optional[List[str]], Field(
         description="List of EVDS series codes for action='multi_series' (max 20).",
@@ -1878,15 +1711,15 @@ async def get_evds_data(
         default=None
     )] = None,
     aggregation: Annotated[Optional[EvdsAggregationLiteral], Field(
-        description="Aggregation method when resampling. Defaults to series default.",
+        description="Aggregation method when resampling. Defaults to each series' own default. Not applied to datagroup_data.",
         default=None
     )] = None,
     formula: Annotated[Optional[EvdsFormulaLiteral], Field(
-        description="Transformation: raw level, pct_change, year-over-year %, moving avg, etc.",
+        description="Transformation: raw level, pct_change, year-over-year %, moving avg, etc. Not applied to datagroup_data.",
         default="level"
     )] = "level",
     decimals: Annotated[Optional[int], Field(
-        description="Number of decimal places in returned values (0-6).",
+        description="Number of decimal places in returned values (0-6, default 4).",
         default=None,
         ge=0,
         le=6
@@ -1902,9 +1735,9 @@ async def get_evds_data(
     )] = None,
     limit: Annotated[Optional[int], Field(
         description=(
-            "Max observations / records returned per series (payload safety cap). "
-            "Default 100 keeps responses compact; raise it (max 5000) only when "
-            "long history is genuinely needed."
+            "Max records returned: the most recent observations for data actions, the "
+            "first matches for catalog actions. The response says when it was cut. "
+            "Raise it (max 5000) only when long history is genuinely needed."
         ),
         default=100,
         ge=1,
@@ -1913,23 +1746,19 @@ async def get_evds_data(
 ) -> str:
     """Access TCMB EVDS macro data.
 
-    Catalog actions (no API key): categories, datagroups, series_list, search,
-    search_server, series_info, dashboards.
-
-    Data fetch actions (EVDS_API_KEY required): series, multi_series,
-    datagroup_data, dashboard.
-
-    Free API key at https://evds3.tcmb.gov.tr; set EVDS_API_KEY env var.
+    Data comes at the series' own frequency unless `frequency` asks for a coarser one.
+    Series marked "Arşiv" (archive) are discontinued: look for the current one.
 
     Examples:
-      action='categories'                                                      -> 145 categories
+      action='categories'                                                      -> all categories
       action='datagroups', category_id=2501                                    -> FX rate datagroups
-      action='series_list', datagroup_code='bie_dkdovizgn'                     -> 137 FX series
-      action='search', keyword='dollar'                                        -> matching catalog entries
-      action='series', series_code='TP.DK.USD.A.YTL', period='1y'              -> USD/TRY daily history
-      action='series', series_code='TP.FG.J0', period='3y', formula='yoy_pct'  -> CPI YoY%
+      action='series_list', datagroup_code='bie_dkdovytl'                      -> its series
+      action='search', keyword='dolar'                                         -> matching datagroups and series
+      action='series', series_code='TP.DK.USD.A.YTL', period='1mo'             -> USD/TRY, daily
+      action='series', series_code='TP.TUKFIY2025.GENEL', formula='yoy_pct'    -> CPI YoY%
       action='multi_series', series_codes=['TP.DK.USD.A.YTL','TP.DK.EUR.A.YTL']
-      action='datagroup_data', datagroup_code='bie_dkdovizgn', period='1mo'    -> all series in one HTTP call
+      action='datagroup_data', datagroup_code='bie_dkdovytl', period='1mo'     -> all its series
+      action='dashboard', dashboard_name='baslica-gostergeler'                 -> headline indicators
     """
     validate_evds_params(action, {
         "category_id": category_id,

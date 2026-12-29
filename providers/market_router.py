@@ -7,8 +7,10 @@ NOTE: This module returns raw dicts, not Pydantic models, to avoid validation ov
 """
 import asyncio
 import ipaddress
+import json
 import socket
-from datetime import datetime, timedelta
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 import logging
@@ -20,6 +22,7 @@ from models.unified_base import (
     resolve_market,
 )
 from providers.blocking import run_blocking
+from providers.canonical_series import FX_ASSET_NAMES, resolve_fx_asset
 from providers.volume_sanitizer import (
     NO_VOLUME_WARNING, sanitize_series_volume, sanitize_volume
 )
@@ -102,6 +105,18 @@ def parse_tcmb_number(value: Optional[str]) -> Optional[float]:
         raise ValueError(f"Could not parse TCMB number {value!r}: {e}") from e
 
 
+def fold_text(text: str) -> str:
+    """Case- and accent-insensitive form, so 'altin', 'Altın' and 'ALTIN' all match."""
+    lowered = str(text).replace("İ", "i").replace("I", "i").lower().replace("ı", "i")
+    decomposed = unicodedata.normalize("NFKD", lowered)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).strip()
+
+
+async def _nothing() -> None:
+    """An awaitable that yields nothing, for optional members of a gather()."""
+    return None
+
+
 class MarketRouter:
     """Routes unified tool requests to appropriate market-specific providers."""
 
@@ -150,7 +165,8 @@ class MarketRouter:
         limit: int = 10
     ) -> Dict[str, Any]:
         """Search for symbols across markets. Returns raw dict (no Pydantic validation)."""
-        matches = []
+        matches: List[Dict[str, Any]] = []
+        warnings: List[str] = []
         source = "unknown"
 
         if market == MarketType.BIST:
@@ -165,22 +181,17 @@ class MarketRouter:
                         "asset_type": "stock",
                         "exchange": "BIST"
                     })
+            try:
+                indices = await self._search_bist_indices(query, limit)
+            except Exception as e:
+                logger.warning(f"BIST index search failed: {e}")
+                warnings.append(f"BIST indices could not be searched: {e}")
+            else:
+                matches = (matches + indices)[:limit]
 
         elif market == MarketType.US:
             source = "yfinance"
-            result = await self._client.search_us_stock(query)
-            if result and result.get("found") and result.get("info"):
-                info = result["info"]
-                matches.append({
-                    "symbol": info.get("symbol", query.upper()),
-                    "name": info.get("name", query.upper()),
-                    "market": "us",
-                    "asset_type": info.get("quote_type", "equity"),
-                    "sector": info.get("sector"),
-                    "industry": info.get("industry"),
-                    "exchange": info.get("exchange"),
-                    "currency": info.get("currency", "USD")
-                })
+            matches = await self._search_us(query, limit)
 
         elif market == MarketType.FUND:
             source = "tefas"
@@ -195,48 +206,176 @@ class MarketRouter:
                         "currency": "TRY"
                     })
 
-        elif market == MarketType.CRYPTO_TR:
-            source = "btcturk"
-            result = await self._client.get_kripto_exchange_info()
-            if result and result.trading_pairs:
-                query_upper = query.upper()
-                for pair in result.trading_pairs:
-                    pair_symbol = pair.symbol or pair.name or ""
-                    if query_upper in pair_symbol:
-                        matches.append({
-                            "symbol": pair_symbol,
-                            "name": pair_symbol,
-                            "market": "crypto_tr",
-                            "asset_type": "crypto",
-                            "exchange": "btcturk"
-                        })
-                        if len(matches) >= limit:
-                            break
+        elif market == MarketType.FX:
+            source = "canlidoviz"
+            matches = self._search_fx(query, limit)
 
-        elif market == MarketType.CRYPTO_GLOBAL:
-            source = "coinbase"
-            result = await self._client.get_coinbase_exchange_info()
-            if result and result.trading_pairs:
-                query_upper = query.upper()
-                for product in result.trading_pairs:
-                    product_id = product.product_id or ""
-                    if query_upper in product_id:
-                        matches.append({
-                            "symbol": product_id,
-                            "name": product.base_name or product_id,
-                            "market": "crypto_global",
-                            "asset_type": "crypto",
-                            "exchange": "coinbase",
-                            "currency": product.quote_name
-                        })
-                        if len(matches) >= limit:
-                            break
+        elif market in (MarketType.CRYPTO, MarketType.CRYPTO_TR, MarketType.CRYPTO_GLOBAL):
+            matches, source, warnings = await self._search_crypto(query, market, limit)
+
+        else:
+            raise ValueError(
+                f"search_symbol does not serve market '{market.value}'. "
+                "Supported: bist, us, crypto, fx, fund."
+            )
+
+        if not matches and not warnings:
+            warnings.append(
+                f"No {market.value} symbol matches '{query}'. Try a shorter fragment, "
+                "the ticker itself, or another market."
+            )
 
         return {
             "metadata": self._create_metadata(market, query, source),
             "matches": matches,
-            "total_count": len(matches)
+            "total_count": len(matches),
+            "warnings": warnings,
         }
+
+    @staticmethod
+    async def _search_bist_indices(query: str, limit: int) -> List[Dict[str, Any]]:
+        """BIST indices whose code or (unaccented, upper-case) name contains the query."""
+        import borsapy as bp
+
+        wanted = query.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")).upper().strip()
+        return [
+            {
+                "symbol": index["symbol"], "name": index["name"], "market": "bist",
+                "asset_type": "index", "exchange": "BIST",
+            }
+            for index in await run_blocking(bp.all_indices)
+            if wanted in index["symbol"] or wanted in index["name"]
+        ][:limit]
+
+    async def _search_us(self, query: str, limit: int) -> List[Dict[str, Any]]:
+        """US stocks and ETFs by ticker or company name, via Yahoo's own search.
+
+        This used to validate the query as a ticker, so "Apple" found nothing, and then
+        read keys the validator never returned, so "AAPL" found nothing either.
+        """
+        import yfinance as yf
+
+        # Yahoo ranks futures, options and foreign listings alongside US equities, so
+        # over-ask and filter rather than returning a short list.
+        search = await run_blocking(
+            lambda: yf.Search(query, max_results=max(limit * 3, 20), news_count=0).quotes
+        )
+        matches = []
+        for q in search or []:
+            symbol = str(q.get("symbol") or "")
+            if q.get("quoteType") not in ("EQUITY", "ETF", "MUTUALFUND", "INDEX"):
+                continue
+            # A dot suffix is a foreign listing (AAPL.MX); US share classes use a dash.
+            if not symbol or "." in symbol:
+                continue
+            matches.append({
+                "symbol": symbol,
+                "name": q.get("longname") or q.get("shortname") or symbol,
+                "market": "us",
+                "asset_type": str(q.get("quoteType")).lower(),
+                "sector": q.get("sector"),
+                "industry": q.get("industry"),
+                "exchange": q.get("exchDisp") or q.get("exchange"),
+            })
+            if len(matches) >= limit:
+                break
+        return matches
+
+    @staticmethod
+    def _search_fx(query: str, limit: int) -> List[Dict[str, Any]]:
+        """Currencies, metals and commodities, by code or by Turkish/English name."""
+        needle = fold_text(query)
+        matches = []
+        for symbol, names in FX_ASSET_NAMES.items():
+            haystack = fold_text(" ".join((symbol, *names)))
+            if needle in haystack:
+                matches.append({
+                    "symbol": symbol,
+                    "name": " / ".join(names[:2]),
+                    "market": "fx",
+                    "asset_type": "fx",
+                    "currency": resolve_fx_asset(symbol).currency,
+                })
+        return matches[:limit]
+
+    async def _search_crypto(self, query: str, market: MarketType, limit: int) -> tuple:
+        """Search BtcTurk and Coinbase pairs; market='crypto' covers both."""
+        wanted = fold_text(query).replace("-", "").replace("/", "")
+        want_tr = market in (MarketType.CRYPTO, MarketType.CRYPTO_TR)
+        want_global = market in (MarketType.CRYPTO, MarketType.CRYPTO_GLOBAL)
+
+        btcturk, coinbase = await asyncio.gather(
+            self._client.get_kripto_exchange_info() if want_tr else _nothing(),
+            self._client.get_coinbase_exchange_info() if want_global else _nothing(),
+        )
+
+        warnings: List[str] = []
+        for venue, asked, result in (
+            ("BtcTurk", want_tr, btcturk), ("Coinbase", want_global, coinbase)
+        ):
+            error = getattr(result, "error_message", None)
+            if asked and error:
+                warnings.append(f"{venue} could not be searched: {error}")
+
+        # Coinbase publishes coin names ("Bitcoin"); BtcTurk only publishes codes. Use
+        # the names to find BtcTurk's pairs too.
+        coin_names = {
+            p.base_currency_id: p.base_name
+            for p in (getattr(coinbase, "trading_pairs", None) or [])
+            if p.base_currency_id
+        }
+
+        def rank(code: Optional[str], name: Optional[str], pair: str) -> Optional[int]:
+            code_f, name_f = fold_text(code or ""), fold_text(name or "")
+            pair_f = fold_text(pair).replace("-", "")
+            if wanted in (code_f, name_f, pair_f):
+                return 0
+            if code_f.startswith(wanted) or name_f.startswith(wanted):
+                return 1
+            if wanted in pair_f or wanted in name_f:
+                return 2
+            return None
+
+        found = []
+        for pair in (getattr(btcturk, "trading_pairs", None) or []):
+            symbol = pair.symbol or pair.name or ""
+            name = coin_names.get(pair.numerator)
+            score = rank(pair.numerator, name, symbol)
+            if symbol and score is not None:
+                found.append((score, 0, {
+                    "symbol": symbol,
+                    "name": name or pair.numerator or symbol,
+                    "market": "crypto",
+                    "asset_type": "crypto",
+                    "exchange": "btcturk",
+                    "currency": pair.denominator,
+                }))
+        for product in (getattr(coinbase, "trading_pairs", None) or []):
+            symbol = product.product_id or ""
+            score = rank(product.base_currency_id, product.base_name, symbol)
+            if symbol and score is not None:
+                found.append((score, 1, {
+                    "symbol": symbol,
+                    "name": product.base_name or symbol,
+                    "market": "crypto",
+                    "asset_type": "crypto",
+                    "exchange": "coinbase",
+                    "currency": product.quote_currency_id,
+                }))
+        found.sort(key=lambda f: f[0])
+
+        if want_tr and want_global:
+            # Alternate the venues, or one exchange's long tail fills the whole page.
+            by_venue = [[f for f in found if f[1] == v] for v in (0, 1)]
+            mixed = []
+            for i in range(max((len(v) for v in by_venue), default=0)):
+                mixed.extend(v[i] for v in by_venue if i < len(v))
+            found = sorted(mixed, key=lambda f: f[0])
+
+        source = {
+            (True, True): "btcturk+coinbase", (True, False): "btcturk",
+        }.get((want_tr, want_global), "coinbase")
+        return [f[2] for f in found[:limit]], source, warnings
 
     # --- Company Profile ---
 
@@ -272,9 +411,13 @@ class MarketRouter:
             result = await self._client.get_sirket_bilgileri_yfinance(ticker)
             if result and result.get("bilgiler"):
                 p = result["bilgiler"]
+                code = symbol.upper().removesuffix(".IS")
+                name = getattr(p, 'longName', None)
+                if not name or name.upper() == code:
+                    name = (await self._kap_names()).get(code) or code
                 profile = {
-                    "symbol": getattr(p, 'symbol', symbol.upper()),
-                    "name": getattr(p, 'longName', None) or symbol.upper(),
+                    "symbol": code,
+                    "name": name,
                     "market": "bist",
                     "description": getattr(p, 'longBusinessSummary', None),
                     "sector": getattr(p, 'sector', None),
@@ -355,6 +498,57 @@ class MarketRouter:
 
     # --- Quick Info ---
 
+    async def _kap_names(self) -> Dict[str, str]:
+        """BIST ticker -> company name, from KAP's cached list. Empty if KAP is down.
+
+        borsapy has no company names, so BIST rows used to carry the ticker as `name`.
+        """
+        try:
+            companies = await self._client.kap_provider.get_all_companies()
+        except Exception as e:
+            logger.warning(f"KAP company names unavailable: {e}")
+            return {}
+        names = {}
+        for company in companies or []:
+            # KAP lists multi-ticker companies as "ISATR, ISBTR, ISCTR".
+            for code in str(company.ticker_kodu or "").split(","):
+                if code.strip():
+                    names[code.strip().upper()] = company.sirket_adi
+        return names
+
+    @staticmethod
+    def _quote_row(info: Any, symbol: str, market: MarketType, names: Dict[str, str]) -> Dict[str, Any]:
+        """One stock quote. The single, batch, BIST and US paths all build it here."""
+        def field(name):
+            return getattr(info, name, None)
+
+        price, previous = field("last_price"), field("previous_close")
+        code = (field("symbol") or symbol).upper().removesuffix(".IS")
+        long_name = field("long_name")
+        if not long_name or long_name.upper() == code:
+            long_name = names.get(code) or code
+        return {
+            "symbol": code,
+            "name": long_name,
+            "market": market.value,
+            "currency": field("currency") or ("TRY" if market == MarketType.BIST else "USD"),
+            "current_price": price,
+            "previous_close": previous,
+            "change_percent": (
+                round((price / previous - 1) * 100, 2) if price and previous else None
+            ),
+            "volume": field("volume"),
+            "market_cap": field("market_cap"),
+            "pe_ratio": field("pe_ratio"),
+            "pb_ratio": field("price_to_book"),
+            "roe": field("return_on_equity"),
+            "dividend_yield": field("dividend_yield"),
+            "week_52_high": field("fifty_two_week_high"),
+            "week_52_low": field("fifty_two_week_low"),
+            "avg_volume": field("average_volume"),
+            "beta": field("beta"),
+        }
+
     async def get_quick_info(
         self,
         symbols: Union[str, List[str]],
@@ -363,129 +557,67 @@ class MarketRouter:
         """Get quick info for single or multiple symbols. Returns raw dict."""
         is_multi = isinstance(symbols, list)
         symbol_list = symbols if is_multi else [symbols]
-        source = "unknown"
-        results = []
-        warnings = []
+        warnings: List[str] = []
+        results: List[Dict[str, Any]] = []
 
         if market == MarketType.BIST:
-            source = "yfinance"
-            if is_multi:
-                result = await self._client.get_hizli_bilgi_multi(symbol_list)
-                data_list = result.get("data") if isinstance(result, dict) else (result.data if hasattr(result, 'data') else None)
-                if result and data_list:
-                    for item in data_list:
-                        if isinstance(item, dict):
-                            b = item.get("hizli_bilgi")
-                        else:
-                            b = item.hizli_bilgi if hasattr(item, 'hizli_bilgi') else item
-                        if b:
-                            results.append({
-                                "symbol": getattr(b, 'symbol', ''),
-                                "name": getattr(b, 'long_name', None) or getattr(b, 'symbol', ''),
-                                "market": "bist",
-                                "currency": getattr(b, 'currency', 'TRY'),
-                                "current_price": getattr(b, 'last_price', None),
-                                "change_percent": None,
-                                "volume": getattr(b, 'volume', None),
-                                "market_cap": getattr(b, 'market_cap', None),
-                                "pe_ratio": getattr(b, 'pe_ratio', None),
-                                "pb_ratio": getattr(b, 'price_to_book', None),
-                                "roe": getattr(b, 'return_on_equity', None),
-                                "dividend_yield": getattr(b, 'dividend_yield', None),
-                                "week_52_high": getattr(b, 'fifty_two_week_high', None),
-                                "week_52_low": getattr(b, 'fifty_two_week_low', None),
-                                "avg_volume": getattr(b, 'average_volume', None),
-                                "beta": getattr(b, 'beta', None)
-                            })
-                    warnings = result.get("warnings", []) if isinstance(result, dict) else (result.warnings if hasattr(result, 'warnings') else [])
-            else:
-                result = await self._client.get_hizli_bilgi(symbol_list[0])
-                if result and result.get("hizli_bilgi"):
-                    b = result["hizli_bilgi"]
-                    results.append({
-                        "symbol": getattr(b, 'symbol', symbol_list[0]),
-                        "name": getattr(b, 'long_name', None) or getattr(b, 'symbol', symbol_list[0]),
-                        "market": "bist",
-                        "currency": getattr(b, 'currency', 'TRY'),
-                        "current_price": getattr(b, 'last_price', None),
-                        "change_percent": None,
-                        "volume": getattr(b, 'volume', None),
-                        "market_cap": getattr(b, 'market_cap', None),
-                        "pe_ratio": getattr(b, 'pe_ratio', None),
-                        "pb_ratio": getattr(b, 'price_to_book', None),
-                        "roe": getattr(b, 'return_on_equity', None),
-                        "dividend_yield": getattr(b, 'dividend_yield', None),
-                        "week_52_high": getattr(b, 'fifty_two_week_high', None),
-                        "week_52_low": getattr(b, 'fifty_two_week_low', None),
-                        "avg_volume": getattr(b, 'average_volume', None),
-                        "beta": getattr(b, 'beta', None)
-                    })
+            single, batch = self._client.get_hizli_bilgi, self._client.get_hizli_bilgi_multi
+            names = await self._kap_names()
+        else:
+            single, batch = self._client.get_us_quick_info, self._client.get_us_quick_info_multi
+            names = {}
 
-        elif market == MarketType.US:
-            source = "yfinance"
-            if is_multi:
-                result = await self._client.get_us_quick_info_multi(symbol_list)
-                data_list = result.get("data") if isinstance(result, dict) else (result.data if hasattr(result, 'data') else None)
-                if result and data_list:
-                    for item in data_list:
-                        if isinstance(item, dict):
-                            i = item.get("bilgiler")
-                        else:
-                            i = item.bilgiler if hasattr(item, 'bilgiler') else item
-                        if i:
-                            results.append({
-                                "symbol": getattr(i, 'symbol', ''),
-                                "name": getattr(i, 'long_name', None) or getattr(i, 'symbol', ''),
-                                "market": "us",
-                                "currency": getattr(i, 'currency', 'USD'),
-                                "current_price": getattr(i, 'last_price', None),
-                                "change_percent": None,
-                                "volume": getattr(i, 'volume', None),
-                                "market_cap": getattr(i, 'market_cap', None),
-                                "pe_ratio": getattr(i, 'pe_ratio', None),
-                                "pb_ratio": getattr(i, 'price_to_book', None),
-                                "ps_ratio": None,
-                                "roe": getattr(i, 'return_on_equity', None),
-                                "dividend_yield": getattr(i, 'dividend_yield', None),
-                                "week_52_high": getattr(i, 'fifty_two_week_high', None),
-                                "week_52_low": getattr(i, 'fifty_two_week_low', None),
-                                "avg_volume": getattr(i, 'average_volume', None),
-                                "beta": getattr(i, 'beta', None)
-                            })
-                    warnings = result.get("warnings", []) if isinstance(result, dict) else (result.warnings if hasattr(result, 'warnings') else [])
-            else:
-                result = await self._client.get_us_quick_info(symbol_list[0])
-                if result and result.get("bilgiler"):
-                    i = result["bilgiler"]
-                    results.append({
-                        "symbol": getattr(i, 'symbol', symbol_list[0]),
-                        "name": getattr(i, 'long_name', None) or getattr(i, 'symbol', symbol_list[0]),
-                        "market": "us",
-                        "currency": getattr(i, 'currency', 'USD'),
-                        "current_price": getattr(i, 'last_price', None),
-                        "change_percent": None,
-                        "volume": getattr(i, 'volume', None),
-                        "market_cap": getattr(i, 'market_cap', None),
-                        "pe_ratio": getattr(i, 'pe_ratio', None),
-                        "pb_ratio": getattr(i, 'price_to_book', None),
-                        "ps_ratio": None,
-                        "roe": getattr(i, 'return_on_equity', None),
-                        "dividend_yield": getattr(i, 'dividend_yield', None),
-                        "week_52_high": getattr(i, 'fifty_two_week_high', None),
-                        "week_52_low": getattr(i, 'fifty_two_week_low', None),
-                        "avg_volume": getattr(i, 'average_volume', None),
-                        "beta": getattr(i, 'beta', None)
-                    })
+        def as_dict(result):
+            if result is None or isinstance(result, dict):
+                return result or {}
+            return {
+                k: getattr(result, k, None)
+                for k in ("data", "warnings", "hizli_bilgi", "bilgiler", "error", "error_message")
+            }
 
-        data = results if is_multi else (results[0] if results else None)
+        def info_of(item):
+            item = as_dict(item)
+            return item.get("hizli_bilgi") or item.get("bilgiler")
+
+        if is_multi:
+            result = as_dict(await batch(symbol_list))
+            for item in result.get("data") or []:
+                info = info_of(item)
+                if info:
+                    results.append(self._quote_row(info, "", market, names))
+            warnings = list(result.get("warnings") or [])
+            if result.get("error"):
+                warnings.append(str(result["error"]))
+        else:
+            result = as_dict(await single(symbol_list[0]))
+            info = info_of(result)
+            if info:
+                results.append(self._quote_row(info, symbol_list[0], market, names))
+            elif result.get("error") or result.get("error_message"):
+                warnings.append(
+                    f"{symbol_list[0]}: {result.get('error') or result.get('error_message')}"
+                )
+
+        # A row with no price is not a quote, and counting it as one is how an unknown
+        # ticker came back `successful_count: 1`.
+        priced = [r for r in results if r["current_price"] is not None]
+        for row in results:
+            if row["current_price"] is None:
+                warnings.append(f"{row['symbol']}: no price published")
+        if not priced:
+            raise DataNotAvailableError(
+                f"No quote for {', '.join(symbol_list)} in market '{market.value}'. "
+                + "; ".join(warnings)
+            )
+
         return {
             "metadata": self._create_metadata(
-                market, symbol_list, source,
-                successful=len(results),
-                failed=len(symbol_list) - len(results),
+                market, symbol_list, "borsapy" if market == MarketType.BIST else "yfinance",
+                successful=len(priced),
+                failed=len(symbol_list) - len(priced),
                 warnings=warnings
             ),
-            "data": data
+            "data": priced if is_multi else priced[0]
         }
 
     # --- Historical Data ---
@@ -526,6 +658,14 @@ class MarketRouter:
             # exists — get_fund_price_series — it was simply never wired in. TEFAS is
             # close-only, and its dates are PUBLICATION dates: the NAV they carry is
             # marked to the previous trading day (canonical_series.fund_valuation_date).
+            notes = []
+            if period and not (start_date or end_date):
+                # TEFAS keeps five years and refuses a longer window.
+                longest = datetime.now(timezone.utc) - timedelta(days=5 * 365)
+                win_start = max(self._resolve_window(period, None, None)[0], longest)
+                start_date = win_start.strftime("%Y-%m-%d")
+                if period == "max":
+                    notes.append("TEFAS serves at most the last five years of prices.")
             raw = await self.get_fund_price_series(symbol, start_date, end_date)
             rows = [
                 {
@@ -543,7 +683,7 @@ class MarketRouter:
                 "end_date": end_date,
                 "data": rows,
                 "data_points": len(rows),
-                "warnings": [
+                "warnings": notes + [
                     "Fund dates are TEFAS publication dates. The NAV each one carries "
                     "is marked to the close of the previous trading day, so a fund's "
                     "window sits one trading day behind a stock's.",
@@ -561,7 +701,7 @@ class MarketRouter:
             # adopted yfinance's period names without yfinance's semantics. Resolve
             # the period to explicit dates ourselves; _clamp_to_window then holds the
             # span to what was asked for.
-            if period and not (start_date or end_date):
+            if period and period != "max" and not (start_date or end_date):
                 win_start, win_end = self._resolve_window(period, None, None)
                 if win_start and win_end:
                     start_date = win_start.strftime("%Y-%m-%d")
@@ -656,28 +796,24 @@ class MarketRouter:
             # into an empty candle list.
             win_start, win_end = self._resolve_window(period, start_date, end_date)
 
-            # Coinbase caps at 350 candles per request. Over that it answers HTTP 400,
-            # the provider swallows it into an empty candle list, and the caller was
-            # told "no data" — when the truth is the window is too wide. A 1-year
-            # daily request (365 candles) hits this every time.
-            if win_start and win_end:
-                span_days = (win_end - win_start).days
-                if span_days > COINBASE_MAX_CANDLES:
-                    raise ValueError(
-                        f"Coinbase serves at most {COINBASE_MAX_CANDLES} candles per "
-                        f"request; {span_days} days of {interval} bars were asked for. "
-                        f"Narrow the window, or use market='crypto_tr' (BtcTurk), "
-                        f"which has no such cap."
+            granularity = self._coinbase_granularity(interval)
+            windows = self._coinbase_windows(win_start, win_end)[::-1]
+            # Newest first and four at a time: fifteen requests at once earn an HTTP 429,
+            # and an empty batch means the pair was not listed any earlier.
+            for batch in (windows[n:n + 4] for n in range(0, len(windows), 4)):
+                results = await asyncio.gather(*(
+                    self._client.get_coinbase_ohlc(
+                        symbol, start=start, end=end, granularity=granularity
                     )
-
-            result = await self._client.get_coinbase_ohlc(
-                symbol,
-                start=str(int(win_start.timestamp())) if win_start else None,
-                end=str(int(win_end.timestamp())) if win_end else None,
-                granularity=self._coinbase_granularity(interval),
-            )
-            if result and result.candles:
-                for dp in result.candles:
+                    for start, end in batch
+                ))
+                failed = next((r.error_message for r in results if r.error_message), None)
+                if failed:
+                    raise RuntimeError(failed)
+                candles = [candle for result in results for candle in result.candles]
+                if not candles:
+                    break
+                for dp in candles:
                     data_points.append({
                         "date": dp.start,  # CoinbaseCandle uses 'start' not 'time'
                         "open": dp.open,
@@ -696,16 +832,29 @@ class MarketRouter:
             import borsapy as bp
             from providers.canonical_series import resolve_fx_asset
             source = "borsapy"
+            # borsapy answers a period it does not know ("ytd") with one month.
+            if period and period != "max" and not (start_date or end_date):
+                start_date = self._resolve_window(period, None, None)[0].strftime("%Y-%m-%d")
             try:
                 # Resolve through the same registry get_fx_data uses. This branch used
                 # to pass the symbol straight to bp.FX(), so `XPT-USD` returned the
                 # USD platinum ounce here and the TRY platinum gram there — two assets,
                 # two currencies, one name. `gumus` and `ons` had no historical path
                 # at all because only the other tool applied the mapping.
-                fx = bp.FX(resolve_fx_asset(symbol).provider_symbol)
-                hist = await run_blocking(
-                    fx.history, period=period or "1mo", start=start_date, end=end_date
-                )
+                spec = resolve_fx_asset(symbol)
+                if symbol.upper() == "WTI":
+                    import yfinance as yf
+                    source = "yfinance"
+                    asset = yf.Ticker(spec.provider_symbol)
+                else:
+                    asset = bp.FX(spec.provider_symbol)
+                window = {"start": start_date, "end": end_date} if start_date or end_date \
+                    else {"period": period or "1mo"}
+                if source == "yfinance" and end_date:   # Yahoo leaves the end day out
+                    window["end"] = (
+                        datetime.fromisoformat(end_date) + timedelta(days=1)
+                    ).strftime("%Y-%m-%d")
+                hist = await run_blocking(asset.history, **window)
                 if hist is not None and len(hist) > 0:
                     for idx, row in hist.iterrows():
                         date_str = idx.strftime('%Y-%m-%d') if hasattr(idx, 'strftime') else str(idx)
@@ -718,7 +867,7 @@ class MarketRouter:
                             "volume": None
                         })
             except Exception as e:
-                logger.warning(f"FX historical data error for {symbol}: {e}")
+                raise DataNotAvailableError(f"No price history for '{symbol}': {e}") from e
 
         # Forwarding the window to the provider is not enough: BtcTurk's graph API is
         # handed from/to and still answers with a superset (a 07-01..07-10 request came
@@ -830,23 +979,43 @@ class MarketRouter:
         Explicit dates win. A period is measured back from now. Returns (None, None)
         when neither is given, letting the provider apply its own default.
         """
+        # Crypto days are UTC days. Read in the machine's own zone, "2026-01-01" ended at
+        # 21:00 UTC the evening before and lost its last candle.
+        now = datetime.now(timezone.utc)
         if start_date or end_date:
-            start = datetime.fromisoformat(start_date) if start_date else None
-            end = datetime.fromisoformat(end_date) if end_date else datetime.now()
+            start = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc) if start_date else None
+            end = datetime.fromisoformat(end_date).replace(tzinfo=timezone.utc) if end_date else now
             return start, end
 
+        if period == "ytd":
+            return datetime(now.year, 1, 1, tzinfo=timezone.utc), now
+        if period == "max":
+            # Before either exchange's first candle; left to the provider this was a month.
+            return datetime(2013, 1, 1, tzinfo=timezone.utc), now
         if period:
-            days = MarketRouter._PERIOD_DAYS.get(period)
-            if days is None:
-                # "ytd" / "max" have no fixed span; let the provider default.
-                if period == "ytd":
-                    now = datetime.now()
-                    return datetime(now.year, 1, 1), now
-                return None, None
-            end = datetime.now()
-            return end - timedelta(days=days), end
+            return now - timedelta(days=MarketRouter._PERIOD_DAYS[period]), now
 
         return None, None
+
+    @staticmethod
+    def _coinbase_windows(
+        start: Optional[datetime], end: Optional[datetime]
+    ) -> List[Tuple[Optional[str], Optional[str]]]:
+        """The window in unix seconds, cut into requests Coinbase accepts (daily candles).
+
+        Over 350 candles it answers HTTP 400, so a plain one-year request always failed.
+        """
+        if start is None or end is None:
+            return [(str(int(start.timestamp())) if start else None,
+                     str(int(end.timestamp())) if end else None)]
+        # Both ends count, so a span of 349 days can hold 350 candles.
+        step = timedelta(days=COINBASE_MAX_CANDLES - 1)
+        windows = []
+        while start <= end:
+            stop = min(start + step, end)
+            windows.append((str(int(start.timestamp())), str(int(stop.timestamp()))))
+            start = stop + timedelta(seconds=1)
+        return windows
 
     @staticmethod
     def _coinbase_granularity(interval: str) -> str:
@@ -894,176 +1063,121 @@ class MarketRouter:
 
     # --- Technical Analysis ---
 
+    # Our timeframes (BtcTurk's own) -> Coinbase granularity.
+    _CRYPTO_CANDLES = {
+        "1m": "ONE_MINUTE", "5m": "FIVE_MINUTE", "15m": "FIFTEEN_MINUTE",
+        "30m": "THIRTY_MINUTE", "1h": "ONE_HOUR", "4h": "FOUR_HOUR", "1d": "ONE_DAY",
+        "1W": None,
+    }
+
+    async def _crypto_indicators(self, symbol: str, market: MarketType, timeframe: str):
+        """(price, moving averages, indicators) on the exchange's own candles."""
+        granularity = self._CRYPTO_CANDLES[timeframe]
+        if market == MarketType.CRYPTO_TR:
+            result = await self._client.get_kripto_teknik_analiz(symbol, timeframe)
+        elif granularity is None:
+            raise ValueError("Coinbase has no weekly candles; use timeframe='1d' or a BtcTurk pair.")
+        else:
+            result = await self._client.get_coinbase_teknik_analiz(symbol, granularity)
+        if result.error_message or not result.teknik_indiktorler:
+            raise DataNotAvailableError(
+                f"No technical analysis for '{symbol}': {result.error_message or 'no candles returned'}"
+            )
+        price = result.fiyat_analizi.guncel_fiyat if result.fiyat_analizi else None
+        averages = result.hareketli_ortalamalar
+        return price, averages.model_dump() if averages else {}, result.teknik_indiktorler.model_dump()
+
+    @staticmethod
+    def _technical_signals(
+        price: Optional[float], averages: Dict[str, Any], indicators: Dict[str, Any]
+    ) -> Dict[str, Optional[str]]:
+        """Read the same words off the same numbers in every market."""
+        def known(*values):
+            return all(v is not None for v in values)
+
+        trend = rsi = macd = band = None
+        sma_20, sma_50 = averages.get("sma_20"), averages.get("sma_50")
+        if known(price, sma_20, sma_50):
+            trend = ("up" if price > sma_20 > sma_50
+                     else "down" if price < sma_20 < sma_50 else "sideways")
+        if known(indicators["rsi_14"]):
+            rsi = ("overbought" if indicators["rsi_14"] >= 70
+                   else "oversold" if indicators["rsi_14"] <= 30 else "neutral")
+        if known(indicators["macd"], indicators["macd_signal"]):
+            macd = "bullish" if indicators["macd"] > indicators["macd_signal"] else "bearish"
+        if known(price, indicators["bb_upper"], indicators["bb_lower"]):
+            band = ("above_upper" if price > indicators["bb_upper"]
+                    else "below_lower" if price < indicators["bb_lower"] else "inside")
+        return {"trend": trend, "rsi_signal": rsi, "macd_signal": macd, "bb_signal": band}
+
     async def get_technical_analysis(
         self,
         symbol: str,
         market: MarketType,
-        timeframe: str = "1d"
+        timeframe: str = "1d",
+        include_pivots: bool = False,
     ) -> Dict[str, Any]:
         """Get technical analysis indicators. Returns raw dict."""
-        source = "unknown"
-        moving_averages = None
-        indicators = None
-        signals = None
-        current_price = None
-        volume_analysis = None
-
+        error = None
         if market == MarketType.BIST:
-            source = "yfinance"
-            ticker = self._get_ticker_with_suffix(symbol, market)
-            result = await self._client.get_teknik_analiz_yfinance(ticker)
-            if result:
-                if result.get("fiyat_analizi"):
-                    current_price = result["fiyat_analizi"].get("guncel_fiyat")
-                if result.get("teknik_indiktorler"):
-                    ind = result["teknik_indiktorler"]
-                    indicators = {
-                        "rsi_14": ind.get("rsi_14"),
-                        "macd": ind.get("macd"),
-                        "macd_signal": ind.get("macd_signal"),
-                        "macd_histogram": ind.get("macd_histogram"),
-                        "bb_upper": ind.get("bollinger_upper"),
-                        "bb_middle": ind.get("bollinger_middle"),
-                        "bb_lower": ind.get("bollinger_lower")
-                    }
-                if result.get("hareketli_ortalamalar"):
-                    ma = result["hareketli_ortalamalar"]
-                    moving_averages = {
-                        "sma_5": ma.get("sma_5"),
-                        "sma_10": ma.get("sma_10"),
-                        "sma_20": ma.get("sma_20"),
-                        "sma_50": ma.get("sma_50"),
-                        "sma_200": ma.get("sma_200"),
-                        # Reported under their own periods: EMA 12 and 26 used to be
-                        # relabelled ema_20 and ema_50, which are different numbers.
-                        "ema_12": ma.get("ema_12"),
-                        "ema_26": ma.get("ema_26")
-                    }
-                if result.get("trend_analizi"):
-                    t = result["trend_analizi"]
-                    signals = {
-                        "trend": t.get("kisa_vadeli_trend"),
-                        "rsi_signal": result.get("al_sat_sinyali"),
-                        "macd_signal": result.get("sinyal_aciklamasi"),
-                        "bb_signal": None
-                    }
-
+            source, timeframe = "yfinance", "1d"
+            raw = await self._client.get_teknik_analiz_yfinance(
+                self._get_ticker_with_suffix(symbol, market)
+            ) or {}
+            error = raw.get("error")
+            current_price = (raw.get("fiyat_analizi") or {}).get("guncel_fiyat")
+            averages = raw.get("hareketli_ortalamalar") or {}
+            ind = raw.get("teknik_indiktorler")
         elif market == MarketType.US:
-            source = "yfinance"
-            result = await self._client.get_us_technical_analysis(symbol)
-            if result and result.get("indicators"):
-                ind = result["indicators"]
-                current_price = result.get("current_price")
-                moving_averages = {
-                    "sma_5": ind.get("sma_5"),
-                    "sma_10": ind.get("sma_10"),
-                    "sma_20": ind.get("sma_20"),
-                    "sma_50": ind.get("sma_50"),
-                    "sma_200": ind.get("sma_200"),
-                    "ema_12": ind.get("ema_12"),
-                    "ema_26": ind.get("ema_26")
-                }
-                indicators = {
-                    "rsi_14": ind.get("rsi_14"),
-                    "macd": ind.get("macd"),
-                    "macd_signal": ind.get("macd_signal"),
-                    "macd_histogram": ind.get("macd_histogram"),
-                    "bb_upper": ind.get("bollinger_upper"),
-                    "bb_middle": ind.get("bollinger_middle"),
-                    "bb_lower": ind.get("bollinger_lower")
-                }
-                if result.get("trend"):
-                    t = result["trend"]
-                    if isinstance(t, str):
-                        signals = {
-                            "trend": t,
-                            "rsi_signal": None,
-                            "macd_signal": None,
-                            "bb_signal": None
-                        }
-                    else:
-                        signals = {
-                            "trend": t.get("overall_trend"),
-                            "rsi_signal": t.get("rsi_signal"),
-                            "macd_signal": t.get("macd_signal"),
-                            "bb_signal": t.get("bollinger_position")
-                        }
-
-        elif market == MarketType.CRYPTO_TR:
-            source = "btcturk"
-            result = await self._client.get_kripto_teknik_analiz(symbol)
-            if result and result.teknik_indiktorler:
-                ind = result.teknik_indiktorler
-                ma = result.hareketli_ortalamalar
-                if result.fiyat_analizi:
-                    current_price = result.fiyat_analizi.guncel_fiyat
-                if ma:
-                    moving_averages = {
-                        "sma_5": ma.sma_5,
-                        "sma_10": ma.sma_10,
-                        "sma_20": ma.sma_20,
-                        "sma_50": ma.sma_50,
-                        "sma_200": ma.sma_200,
-                        "ema_12": ma.ema_12,
-                        "ema_26": ma.ema_26
-                    }
-                indicators = {
-                    "rsi_14": ind.rsi_14,
-                    "macd": ind.macd,
-                    "macd_signal": ind.macd_signal,
-                    "macd_histogram": ind.macd_histogram,
-                    "bb_upper": ind.bollinger_upper,
-                    "bb_middle": ind.bollinger_middle,
-                    "bb_lower": ind.bollinger_lower
-                }
-
-        elif market == MarketType.CRYPTO_GLOBAL:
-            source = "coinbase"
-            result = await self._client.get_coinbase_teknik_analiz(symbol)
-            if result and result.teknik_indiktorler:
-                ind = result.teknik_indiktorler
-                ma = result.hareketli_ortalamalar
-                if result.fiyat_analizi:
-                    current_price = result.fiyat_analizi.guncel_fiyat
-                if ma:
-                    moving_averages = {
-                        "sma_5": ma.sma_5,
-                        "sma_10": ma.sma_10,
-                        "sma_20": ma.sma_20,
-                        "sma_50": ma.sma_50,
-                        "sma_200": ma.sma_200,
-                        "ema_12": ma.ema_12,
-                        "ema_26": ma.ema_26
-                    }
-                indicators = {
-                    "rsi_14": ind.rsi_14,
-                    "macd": ind.macd,
-                    "macd_signal": ind.macd_signal,
-                    "macd_histogram": ind.macd_histogram,
-                    "bb_upper": ind.bollinger_upper,
-                    "bb_middle": ind.bollinger_middle,
-                    "bb_lower": ind.bollinger_lower
-                }
-
-        if indicators is None:
-            # The schema advertised fx and fund; the router has no branch for either,
-            # so it returned symbol + timeframe and not one indicator, under
-            # `successful_count: 1`.
+            source, timeframe = "yfinance", "1d"
+            raw = await self._client.get_us_technical_analysis(symbol) or {}
+            error = raw.get("error") or raw.get("error_message")
+            current_price = raw.get("current_price")
+            averages = ind = raw.get("indicators")
+        elif market in (MarketType.CRYPTO_TR, MarketType.CRYPTO_GLOBAL):
+            source = "btcturk" if market == MarketType.CRYPTO_TR else "coinbase"
+            current_price, averages, ind = await self._crypto_indicators(symbol, market, timeframe)
+        else:
             raise DataNotAvailableError(
                 f"No technical analysis for '{symbol}' in market '{market.value}'. "
                 "Indicators are computed for bist, us and crypto."
             )
+        if not ind:
+            raise DataNotAvailableError(
+                f"No technical analysis for '{symbol}': {error or 'no price history returned'}"
+            )
 
-        return {
+        moving_averages = {
+            key: averages.get(key)
+            for key in ("sma_5", "sma_10", "sma_20", "sma_50", "sma_200", "ema_12", "ema_26")
+        }
+        indicators = {
+            "rsi_14": ind.get("rsi_14"),
+            "macd": ind.get("macd"),
+            "macd_signal": ind.get("macd_signal"),
+            "macd_histogram": ind.get("macd_histogram"),
+            "bb_upper": ind.get("bollinger_upper"),
+            "bb_middle": ind.get("bollinger_middle"),
+            "bb_lower": ind.get("bollinger_lower"),
+        }
+        result = {
             "metadata": self._create_metadata(market, symbol, source),
             "symbol": symbol.upper(),
             "timeframe": timeframe,
             "current_price": current_price,
             "moving_averages": moving_averages,
             "indicators": indicators,
-            "signals": signals,
-            "volume_analysis": volume_analysis
+            "signals": self._technical_signals(current_price, moving_averages, indicators),
         }
+        if include_pivots:
+            pivots = await self.get_pivot_points(symbol, market)
+            if pivots.get("error"):
+                result["warnings"] = [f"Pivot points are unavailable: {pivots['error']}"]
+            else:
+                result["pivots"] = {
+                    k: v for k, v in pivots.items() if k not in ("metadata", "error")
+                }
+        return result
 
     # --- Pivot Points ---
 
@@ -1172,6 +1286,15 @@ class MarketRouter:
         else:
             return "Hold"
 
+    async def _bist_last_price(self, symbol: str) -> Optional[float]:
+        """Last price of a BIST stock, or None. A missing price must not sink a caller."""
+        try:
+            result = await self._client.get_hizli_bilgi(symbol)
+            return getattr((result or {}).get("hizli_bilgi"), "last_price", None) or None
+        except Exception as e:
+            logger.warning(f"No last price for {symbol}: {e}")
+            return None
+
     async def _get_analyst_single(self, symbol: str, market: MarketType) -> Dict[str, Any]:
         """Get analyst data for a single symbol."""
         summary = None
@@ -1192,7 +1315,10 @@ class MarketRouter:
                         mean_target = getattr(fh[0], 'ortalama', None)
                         low_target = getattr(fh[0], 'dusuk', None)
                         high_target = getattr(fh[0], 'yuksek', None)
-                        current_price = getattr(fh[0], 'guncel', None)
+                        # borsapy reports 0 when it has targets but no price.
+                        current_price = getattr(fh[0], 'guncel', None) or None
+                if current_price is None and mean_target:
+                    current_price = await self._bist_last_price(symbol)
                 if result.get("tavsiye_ozeti"):
                     s = result["tavsiye_ozeti"]
                     summary = {
@@ -1331,63 +1457,53 @@ class MarketRouter:
     # --- Dividends ---
 
     async def _get_dividends_single(self, symbol: str, market: MarketType) -> Dict[str, Any]:
-        """Get dividend history for a single symbol (no metadata)."""
-        dividend_history = []
-        stock_splits = []
-        current_yield = None
-        annual_dividend = None
-        ex_date = None
-        payout_ratio = None
+        """Dividends and splits for one symbol, oldest first (no metadata).
 
+        The two sources disagree on order (borsapy newest-first, yfinance oldest-first)
+        and on what a split "ratio" is, so both are normalised here.
+        """
         if market == MarketType.BIST:
-            ticker = self._get_ticker_with_suffix(symbol, market)
-            result = await self._client.get_temettu_ve_aksiyonlar_yfinance(ticker)
-            if result:
-                if result.get("toplam_temettu_12ay"):
-                    annual_dividend = result["toplam_temettu_12ay"]
-                if result.get("temettuler"):
-                    for t in result["temettuler"]:
-                        date_str = t.tarih.isoformat() if hasattr(t.tarih, 'isoformat') else str(t.tarih)
-                        dividend_history.append({
-                            "ex_date": date_str,
-                            "amount": t.miktar,
-                            "currency": "TRY"
-                        })
-                if result.get("bolunmeler"):
-                    for s in result["bolunmeler"]:
-                        date_str = s.tarih.isoformat() if hasattr(s.tarih, 'isoformat') else str(s.tarih)
-                        stock_splits.append({
-                            "date": date_str,
-                            "ratio": str(s.oran)
-                        })
-
-        elif market == MarketType.US:
+            currency = "TRY"
+            result = await self._client.get_temettu_ve_aksiyonlar_yfinance(
+                self._get_ticker_with_suffix(symbol, market)
+            )
+        else:
+            currency = "USD"
             result = await self._client.get_us_dividends(symbol)
-            if result:
-                if result.get("toplam_temettu_12ay"):
-                    annual_dividend = result["toplam_temettu_12ay"]
-                if result.get("temettuler"):
-                    for t in result["temettuler"]:
-                        date_str = t.tarih.isoformat() if hasattr(t.tarih, 'isoformat') else str(t.tarih)
-                        dividend_history.append({
-                            "ex_date": date_str,
-                            "amount": t.miktar,
-                            "currency": "USD"
-                        })
-                if result.get("bolunmeler"):
-                    for s in result["bolunmeler"]:
-                        date_str = s.tarih.isoformat() if hasattr(s.tarih, 'isoformat') else str(s.tarih)
-                        stock_splits.append({
-                            "date": date_str,
-                            "ratio": str(s.oran)
-                        })
+        result = result or {}
+        if result.get("error"):
+            raise RuntimeError(f"Dividend fetch failed for {symbol.upper()}: {result['error']}")
+
+        def day(value):
+            return (value.isoformat() if hasattr(value, "isoformat") else str(value))[:10]
+
+        dividend_history = sorted(
+            (
+                {"ex_date": day(t.tarih), "amount": t.miktar, "currency": currency}
+                for t in result.get("temettuler") or []
+            ),
+            key=lambda d: d["ex_date"],
+        )
+        stock_splits = sorted(
+            (
+                # Shares held after the split per share held before it, in both markets.
+                {"date": day(s.tarih), "ratio": round(float(s.oran), 6)}
+                for s in result.get("bolunmeler") or []
+            ),
+            key=lambda d: d["date"],
+        )
+
+        annual_dividend = result.get("toplam_temettu_12ay")
+        if not annual_dividend:
+            year_ago = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
+            annual_dividend = sum(
+                d["amount"] for d in dividend_history if d["ex_date"] >= year_ago
+            ) or None
 
         return {
             "symbol": symbol.upper(),
-            "current_yield": current_yield,
             "annual_dividend": annual_dividend,
-            "ex_dividend_date": ex_date,
-            "payout_ratio": payout_ratio,
+            "ex_dividend_date": dividend_history[-1]["ex_date"] if dividend_history else None,
             "dividend_history": dividend_history,
             "stock_splits": stock_splits
         }
@@ -1531,78 +1647,54 @@ class MarketRouter:
         last_n: int = None
     ) -> Dict[str, Any]:
         """Get financial statements for a single symbol (no metadata)."""
-        statements = []
-        warnings = []
-        period_str = "annual" if period == PeriodType.ANNUAL else "quarterly"
+        warnings: List[str] = []
+        quarterly = period != PeriodType.ANNUAL
+        kinds = (
+            ["balance", "income", "cashflow"] if statement_type == StatementType.ALL
+            else [statement_type.value]
+        )
 
+        source, currency, loaded = "yfinance", None, {}
         if market == MarketType.BIST:
-            types_to_fetch = []
-            if statement_type in [StatementType.BALANCE, StatementType.ALL]:
-                types_to_fetch.append(("balance", self._client.get_bilanco))
-            if statement_type in [StatementType.INCOME, StatementType.ALL]:
-                types_to_fetch.append(("income", self._client.get_kar_zarar))
-            if statement_type in [StatementType.CASHFLOW, StatementType.ALL]:
-                types_to_fetch.append(("cashflow", self._client.get_nakit_akisi))
+            try:
+                result = await self._client.bist_statements.load(symbol, quarterly, last_n or 5)
+                loaded, currency, source = result["statements"], "TRY", "isyatirim"
+                if not result["consolidated"]:
+                    warnings.append("Unconsolidated (solo) figures, as banks and insurers report them.")
+                if quarterly and set(kinds) & {"income", "cashflow"}:
+                    warnings.append(
+                        "Income and cash-flow figures are cumulative from January: Q3 covers nine "
+                        "months. Subtract the previous quarter's column for a single quarter."
+                    )
+            except Exception as e:
+                logger.warning(f"İş Yatırım statements failed for {symbol}: {e}")
+                warnings.append(f"İş Yatırım statements unavailable ({e}); figures are from Yahoo Finance.")
 
-            for stmt_name, fetch_func in types_to_fetch:
-                try:
-                    result = await fetch_func(symbol, period_str, last_n)
-                    if result and result.get("tablo"):
-                        tablo = result["tablo"]
-                        periods_list = []
-                        data_dict = {}
-                        if tablo:
-                            periods_list = sorted([k for k in tablo[0].keys() if k != "Kalem"], reverse=True)
-                            for row in tablo:
-                                item_name = row.get("Kalem", "Unknown")
-                                data_dict[item_name] = [row.get(p) for p in periods_list]
-                        statements.append({
-                            "symbol": symbol.upper(),
-                            "statement_type": stmt_name,
-                            "period": period.value if hasattr(period, 'value') else str(period),
-                            "periods": periods_list,
-                            "data": data_dict,
-                            "currency": "TRY"
-                        })
-                except Exception as e:
-                    warnings.append(f"Failed to fetch {stmt_name}: {str(e)}")
+        if source == "yfinance":
+            yahoo_market = "US" if market == MarketType.US else "BIST"
+            result = await self._client.yfinance_provider.get_statements(
+                symbol, kinds, quarterly, yahoo_market
+            )
+            loaded, currency = result["statements"], result["currency"]
+            if last_n and market == MarketType.US:
+                warnings.append("last_n applies to BIST only; Yahoo Finance serves 4-5 periods.")
 
-        elif market == MarketType.US:
-            types_to_fetch = []
-            if statement_type in [StatementType.BALANCE, StatementType.ALL]:
-                types_to_fetch.append(("balance", self._client.get_us_balance_sheet))
-            if statement_type in [StatementType.INCOME, StatementType.ALL]:
-                types_to_fetch.append(("income", self._client.get_us_income_statement))
-            if statement_type in [StatementType.CASHFLOW, StatementType.ALL]:
-                types_to_fetch.append(("cashflow", self._client.get_us_cash_flow))
-
-            for stmt_name, fetch_func in types_to_fetch:
-                try:
-                    result = await fetch_func(symbol, period_str)
-                    if result and result.get("tablo"):
-                        tablo = result["tablo"]
-                        periods_list = []
-                        data_dict = {}
-                        if tablo:
-                            periods_list = sorted([k for k in tablo[0].keys() if k != "Kalem"], reverse=True)
-                            for row in tablo:
-                                item_name = row.get("Kalem", "Unknown")
-                                data_dict[item_name] = [row.get(p) for p in periods_list]
-                        statements.append({
-                            "symbol": symbol.upper(),
-                            "statement_type": stmt_name,
-                            "period": period.value if hasattr(period, 'value') else str(period),
-                            "periods": periods_list,
-                            "data": data_dict,
-                            "currency": "USD"
-                        })
-                except Exception as e:
-                    warnings.append(f"Failed to fetch {stmt_name}: {str(e)}")
-
+        statements = [
+            {
+                "symbol": symbol.upper(), "statement_type": kind,
+                "period": "quarterly" if quarterly else "annual", "currency": currency,
+                **loaded[kind],
+            }
+            for kind in kinds if kind in loaded
+        ]
+        if not statements:
+            raise DataNotAvailableError(f"No {' / '.join(kinds)} statement found for {symbol.upper()}")
+        missing = [kind for kind in kinds if kind not in loaded]
+        if missing:
+            warnings.append(f"Not published for {symbol.upper()}: {', '.join(missing)}.")
         return {
-            "symbol": symbol.upper(),
-            "statements": statements,
-            "warnings": warnings
+            "symbol": symbol.upper(), "source": source,
+            "statements": statements, "warnings": warnings,
         }
 
     async def get_financial_statements(
@@ -1616,7 +1708,7 @@ class MarketRouter:
         """Get financial statements (balance sheet, income, cash flow). Returns raw dict."""
         is_multi = isinstance(symbols, list)
         symbol_list = symbols if is_multi else [symbols]
-        source = "borsapy" if market == MarketType.BIST else "yfinance"
+        source = "isyatirim" if market == MarketType.BIST else "yfinance"
 
         if not is_multi or len(symbol_list) == 1:
             single_result = await self._get_financial_statements_single(
@@ -1624,7 +1716,7 @@ class MarketRouter:
             )
             return {
                 "metadata": self._create_metadata(
-                    market, symbol_list, source, warnings=single_result["warnings"]
+                    market, symbol_list, single_result["source"], warnings=single_result["warnings"]
                 ),
                 "statements": single_result["statements"]
             }
@@ -1652,16 +1744,13 @@ class MarketRouter:
         """Get financial ratios and analysis. Returns raw dict."""
         source = "unknown"
         valuation = None
-        buffett = None
-        core_health = None
-        advanced = None
-        insights = []
-        ratio_warnings = []
+        insights: List[str] = []
+        ratio_warnings: List[str] = []
+        failures: List[str] = []
         current_price = None
 
         if market == MarketType.BIST:
             source = "isyatirim"
-            ticker = self._get_ticker_with_suffix(symbol, market)
 
             if ratio_set in [RatioSetType.VALUATION, RatioSetType.COMPREHENSIVE]:
                 try:
@@ -1695,104 +1784,72 @@ class MarketRouter:
                                         current_price = getattr(bilgi, "last_price", None)
                             except Exception as fallback_err:
                                 logger.debug(f"yfinance P/E fallback failed for {symbol}: {fallback_err}")
+                    elif result:
+                        failures.append(f"Valuation ratios error: {result['error']}")
                 except Exception as e:
-                    ratio_warnings.append(f"Valuation ratios error: {str(e)}")
-
-            if ratio_set in [RatioSetType.BUFFETT, RatioSetType.COMPREHENSIVE]:
-                try:
-                    result = await self._client.calculate_buffett_value_analysis(ticker)
-                    if result:
-                        oe_data = result.get("owner_earnings") or {}
-                        oe_yield_data = result.get("oe_yield") or {}
-                        dcf_data = result.get("dcf_fisher") or {}
-                        sm_data = result.get("safety_margin") or {}
-
-                        oe_value = oe_data.get("owner_earnings") if isinstance(oe_data, dict) else oe_data
-                        oe_yield_value = oe_yield_data.get("oe_yield") if isinstance(oe_yield_data, dict) else oe_yield_data
-                        dcf_value = dcf_data.get("intrinsic_per_share") if isinstance(dcf_data, dict) else dcf_data
-                        sm_value = sm_data.get("safety_margin") if isinstance(sm_data, dict) else sm_data
-
-                        buffett = {
-                            "owner_earnings": oe_value,
-                            "oe_yield": oe_yield_value,
-                            "dcf_intrinsic_value": dcf_value,
-                            "safety_margin": sm_value,
-                            "buffett_score": result.get("buffett_score")
-                        }
-                        insights.extend(result.get("key_insights") or [])
-                        ratio_warnings.extend(result.get("warnings") or [])
-                except Exception as e:
-                    ratio_warnings.append(f"Buffett analysis error: {str(e)}")
-
-            if ratio_set in [RatioSetType.CORE_HEALTH, RatioSetType.COMPREHENSIVE]:
-                try:
-                    result = await self._client.calculate_core_financial_health(ticker)
-                    if result:
-                        roe_data = result.get("roe") or {}
-                        roic_data = result.get("roic") or {}
-                        debt_data = result.get("debt_ratios") or {}
-                        fcf_data = result.get("fcf_margin") or {}
-                        eq_data = result.get("earnings_quality") or {}
-
-                        roe_value = roe_data.get("roe_percent") / 100.0 if isinstance(roe_data, dict) and roe_data.get("roe_percent") else None
-                        roic_value = roic_data.get("roic_percent") / 100.0 if isinstance(roic_data, dict) and roic_data.get("roic_percent") else None
-                        d_to_e = debt_data.get("debt_to_equity") if isinstance(debt_data, dict) else None
-                        d_to_a = debt_data.get("debt_to_assets") if isinstance(debt_data, dict) else None
-                        int_cov = debt_data.get("interest_coverage") if isinstance(debt_data, dict) else None
-                        fcf_value = fcf_data.get("fcf_margin_percent") / 100.0 if isinstance(fcf_data, dict) and fcf_data.get("fcf_margin_percent") else None
-                        eq_value = eq_data.get("cf_to_earnings_ratio") if isinstance(eq_data, dict) else None
-
-                        core_health = {
-                            "roe": roe_value,
-                            "roic": roic_value,
-                            "debt_to_equity": d_to_e,
-                            "debt_to_assets": d_to_a,
-                            "interest_coverage": int_cov,
-                            "fcf_margin": fcf_value,
-                            "earnings_quality": eq_value,
-                            "health_score": result.get("overall_health_score")
-                        }
-                        insights.extend(result.get("strengths") or [])
-                        ratio_warnings.extend(result.get("concerns") or [])
-                except Exception as e:
-                    ratio_warnings.append(f"Core health error: {str(e)}")
-
-            if ratio_set in [RatioSetType.ADVANCED, RatioSetType.COMPREHENSIVE]:
-                try:
-                    result = await self._client.calculate_advanced_metrics(ticker)
-                    if result:
-                        advanced = {
-                            "altman_z_score": result.get("altman_z_score"),
-                            "financial_stability": result.get("financial_stability"),
-                            "real_revenue_growth": result.get("real_revenue_growth"),
-                            "real_earnings_growth": result.get("real_earnings_growth"),
-                            "growth_quality": result.get("growth_quality")
-                        }
-                except Exception as e:
-                    ratio_warnings.append(f"Advanced metrics error: {str(e)}")
+                    failures.append(f"Valuation ratios error: {e}")
 
         elif market == MarketType.US:
             source = "yfinance"
-            result = await self._client.get_us_quick_info(symbol)
-            if result and result.get("bilgiler"):
-                b = result["bilgiler"]
-                current_price = getattr(b, 'last_price', None)
-                valuation = {
-                    "pe_ratio": getattr(b, 'pe_ratio', None),
-                    "pb_ratio": getattr(b, 'price_to_book', None),
-                    "ps_ratio": None
-                }
+            if ratio_set in [RatioSetType.VALUATION, RatioSetType.COMPREHENSIVE]:
+                try:
+                    figures = await self._client.financial_ratios_provider.get_figures(symbol, "US")
+                    info = figures.info
+                    current_price = figures.price
+                    valuation = {
+                        "pe_ratio": info.get("trailingPE"),
+                        "forward_pe": info.get("forwardPE"),
+                        "pb_ratio": info.get("priceToBook"),
+                        "ps_ratio": info.get("priceToSalesTrailing12Months"),
+                        "ev_ebitda": info.get("enterpriseToEbitda"),
+                        "ev_sales": info.get("enterpriseToRevenue"),
+                        "peg_ratio": info.get("trailingPegRatio") or info.get("pegRatio"),
+                    }
+                except Exception as e:
+                    failures.append(f"Valuation ratios error: {e}")
+        else:
+            raise ValueError(f"get_financial_ratios serves bist and us, not '{market.value}'")
+
+        venue = "US" if market == MarketType.US else "BIST"
+        ratios = self._client.financial_ratios_provider
+        analyses = {
+            "buffett": (RatioSetType.BUFFETT, lambda: self._client.buffett_provider.analyze(symbol, venue)),
+            "core_health": (RatioSetType.CORE_HEALTH, lambda: ratios.core_health(symbol, venue)),
+            "advanced": (RatioSetType.ADVANCED, lambda: ratios.advanced(symbol, venue)),
+        }
+        computed: Dict[str, Any] = {}
+        for name, (kind, run) in analyses.items():
+            if ratio_set not in (kind, RatioSetType.COMPREHENSIVE):
+                continue
+            try:
+                result = await run()
+            except Exception as e:
+                logger.warning(f"{name} failed for {symbol}: {e}")
+                failures.append(f"{name} could not be computed: {e}")
+                continue
+            source = "yfinance" if ratio_set != RatioSetType.COMPREHENSIVE else source
+            computed[name] = result["metrics"]
+            insights.extend(i for i in result["insights"] if i not in insights)
+            ratio_warnings.extend(w for w in result["warnings"] if w not in ratio_warnings)
+
+        if not computed and not any(v is not None for v in (valuation or {}).values()):
+            # An answer with nothing but metadata reads as "this company has no ratios".
+            raise DataNotAvailableError(
+                f"No {ratio_set.value} ratios for '{symbol}': "
+                + ("; ".join(failures) or "the source publishes none for this symbol")
+            )
 
         return {
-            "metadata": self._create_metadata(market, symbol, source, warnings=ratio_warnings),
+            "metadata": self._create_metadata(
+                market, symbol, source, warnings=failures + ratio_warnings
+            ),
             "symbol": symbol.upper(),
             "current_price": current_price,
             "valuation": valuation,
-            "buffett": buffett,
-            "core_health": core_health,
-            "advanced": advanced,
+            "buffett": computed.get("buffett"),
+            "core_health": computed.get("core_health"),
+            "advanced": computed.get("advanced"),
             "insights": insights,
-            "warnings": ratio_warnings
         }
 
     # --- Corporate Actions ---
@@ -1809,6 +1866,8 @@ class MarketRouter:
         """Get corporate actions for a single symbol (no metadata)."""
         capital_increases = []
         dividend_history = []
+        # An absent section and a failed fetch look identical once rendered; say which.
+        fetch_errors: List[str] = []
 
         if market == MarketType.BIST:
             try:
@@ -1829,6 +1888,7 @@ class MarketRouter:
                         })
             except Exception as e:
                 logger.warning(f"Error fetching capital increases: {e}")
+                fetch_errors.append(f"Capital increases could not be fetched: {e}")
 
             try:
                 result = await self._client.get_isyatirim_temettu(symbol, yil=year or 0)
@@ -1842,6 +1902,7 @@ class MarketRouter:
                         })
             except Exception as e:
                 logger.warning(f"Error fetching dividend rates: {e}")
+                fetch_errors.append(f"Dividend rates could not be fetched: {e}")
 
         # get_dividends used to be its own tool. It covered BIST *and* US and carried
         # stock splits, while corporate actions were BIST-only — so absorbing it
@@ -1854,33 +1915,49 @@ class MarketRouter:
         # mixed lira-per-share with percent-of-nominal.
         payout = await self._get_dividends_single(symbol, market)
 
+        dividends = payout.get("dividend_history") or []
+        splits = payout.get("stock_splits") or []
+        warnings: List[str] = list(fetch_errors)
+        if year:
+            # `year` used to reach only the İş Yatırım half, so a 2024 request came back
+            # with every dividend since 2004.
+            dividends = [d for d in dividends if d["ex_date"].startswith(str(year))]
+            splits = [s for s in splits if s["date"].startswith(str(year))]
+
         # KO has paid a dividend every quarter since 1962 — 258 of them, ~9.7k
         # characters of ancient history nobody asked for. Keep the recent ones and say
         # how many were dropped; a silent truncation reads as "this is all of them".
-        dividends = payout.get("dividend_history") or []
+        if any(c["date"] is None for c in capital_increases):
+            warnings.append(
+                "A capital increase without a date has no completion date at the source; it is "
+                "usually announced but not carried out yet."
+            )
+
         total_dividends = len(dividends)
-        warnings: List[str] = []
         if total_dividends > self._MAX_DIVIDEND_ROWS:
-            dividends = dividends[-self._MAX_DIVIDEND_ROWS:]
             warnings.append(
                 f"Showing the {self._MAX_DIVIDEND_ROWS} most recent of "
                 f"{total_dividends} dividends. The full history goes back to "
-                f"{payout['dividend_history'][0].get('ex_date', 'inception')}."
+                f"{dividends[0]['ex_date']}; pass `year` to see an earlier one."
             )
+            dividends = dividends[-self._MAX_DIVIDEND_ROWS:]
 
         merged = {
             "symbol": symbol.upper(),
-            "current_yield": payout.get("current_yield"),
             "annual_dividend": payout.get("annual_dividend"),
             "ex_dividend_date": payout.get("ex_dividend_date"),
-            "payout_ratio": payout.get("payout_ratio"),
             "dividends": dividends,
             "dividends_total_count": total_dividends,
-            "stock_splits": payout.get("stock_splits") or [],
+            "stock_splits": splits,
         }
         if market == MarketType.BIST:
             merged["capital_increases"] = capital_increases
             merged["dividend_rates"] = dividend_history
+        if not (dividends or splits or capital_increases or dividend_history) and not warnings:
+            period = f" in {year}" if year else ""
+            warnings.append(
+                f"No dividends, splits or capital increases on record for {symbol.upper()}{period}."
+            )
         if warnings:
             merged["warnings"] = warnings
         return merged
@@ -1954,64 +2031,87 @@ class MarketRouter:
         limit: int = 25
     ) -> Dict[str, Any]:
         """Screen securities with presets or custom filters. Returns raw dict."""
-        source = "yfscreen"
-        stocks = []
-
         if market == MarketType.BIST:
-            result = await self._client.screen_bist_stocks(
+            if security_type not in (None, "equity"):
+                raise ValueError(
+                    f"BIST screening covers equities only, not security_type='{security_type}'"
+                )
+            result = await self._client.bist_screener.screen(preset, custom_filters, limit)
+            source, currency = "isyatirim", "TRY"
+            description, filters = result["description"], result["filters"]
+            total, order, stocks = result["total"], result["sorted_by"], result["stocks"]
+        else:
+            source, currency = "yfscreen", "USD"
+            provider = self._client.yfscreen_provider
+            if preset is not None and preset not in provider.PRESET_FILTERS:
+                raise ValueError(
+                    f"Preset '{preset}' is not available for US securities. "
+                    f"Available: {', '.join(provider.PRESET_FILTERS)}"
+                )
+            result = await provider.screen_securities(
+                security_type=security_type or "equity",
                 preset=preset,
                 custom_filters=custom_filters,
-                limit=limit
+                limit=limit,
             )
-            if result and result.get("results"):
-                for s in result["results"]:
-                    stocks.append({
-                        "symbol": s.get("ticker"),
-                        "name": s.get("name"),
-                        "market": "bist",
-                        "sector": s.get("sector"),
-                        "market_cap": s.get("market_cap"),
-                        "price": s.get("price"),
-                        "change_percent": s.get("change_percent"),
-                        "volume": s.get("volume"),
-                        "pe_ratio": s.get("pe_ratio"),
-                        "dividend_yield": s.get("dividend_yield"),
-                        "additional_data": {}
-                    })
+            if result.get("error_message"):
+                raise ValueError(result["error_message"])
+            security_type = result["security_type"]
+            description, filters = result["filter_description"], result["filters_applied"]
+            total = result["total_results"]
+            field, direction = provider._sort_for(preset, security_type)
+            order = f"{field} ({'descending' if direction == 'DESC' else 'ascending'})"
+            columns = {
+                "ticker": "symbol", "name": "name", "price": "price",
+                "change_percent": "change_percent", "volume": "volume",
+                "market_cap": "market_cap", "net_assets": "net_assets",
+                "expense_ratio": "expense_ratio", "ytd_return": "ytd_return",
+                "pe_ratio": "pe_ratio", "price_to_book": "pb_ratio",
+                "dividend_yield": "dividend_yield", "52w_change": "change_52w_percent",
+                "analyst_rating": "analyst_rating",
+            }
+            stocks = [
+                {label: row.get(key) for key, label in columns.items()}
+                for row in result["results"]
+            ]
 
-        elif market == MarketType.US:
-            result = await self._client.screen_us_securities(
-                preset=preset,
-                security_type=security_type,
-                custom_filters=custom_filters,
-                limit=limit
+        warnings = []
+        if not stocks:
+            warnings.append(
+                "The screen ran and nothing matched. Loosen the filters, or check the units "
+                "with help=True."
             )
-            if result and result.get("results"):
-                for s in result["results"]:
-                    stocks.append({
-                        "symbol": s.get("ticker"),
-                        "name": s.get("name"),
-                        "market": "us",
-                        "sector": s.get("sector"),
-                        "market_cap": s.get("market_cap"),
-                        "price": s.get("price"),
-                        "change_percent": s.get("change_percent"),
-                        "volume": s.get("volume"),
-                        "pe_ratio": s.get("pe_ratio"),
-                        "dividend_yield": s.get("dividend_yield"),
-                        "additional_data": {}
-                    })
-
+        elif total > len(stocks):
+            warnings.append(f"Showing {len(stocks)} of {total} matches; raise `limit` for more.")
         return {
-            "metadata": self._create_metadata(market, "screener", source),
+            "metadata": self._create_metadata(market, "screener", source, warnings=warnings),
             "preset": preset,
-            "security_type": security_type,
-            "filters_applied": custom_filters,
+            "description": description,
+            "security_type": security_type or "equity",
+            "filters_applied": json.dumps(filters, ensure_ascii=False) if filters else None,
+            "sorted_by": order,
+            "currency": currency,
+            "total_count": total,
             "stocks": stocks,
-            "total_count": len(stocks)
         }
 
     # --- Crypto Market ---
+
+    @staticmethod
+    def _exchange_summary(result: Any, quotes: List[Optional[str]]) -> Dict[str, Any]:
+        """Counts taken from the lists themselves.
+
+        The models' `total_pairs` / `total_currencies` fields are never filled by either
+        provider, so reading them answered an exchange-info request with nothing at all.
+        """
+        from collections import Counter
+
+        by_quote = Counter(q for q in quotes if q).most_common(8)
+        return {
+            "pairs_count": len(result.trading_pairs),
+            "currencies_count": len(result.currencies) or None,
+            "pairs_by_quote_currency": ", ".join(f"{q}: {n}" for q, n in by_quote),
+        }
 
     async def get_crypto_market(
         self,
@@ -2054,6 +2154,7 @@ class MarketRouter:
                     }
             elif data_type == DataType.ORDERBOOK:
                 result = await self._client.get_kripto_orderbook(symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.orderbook:
                     ob = result.orderbook
                     orderbook = {
@@ -2066,25 +2167,27 @@ class MarketRouter:
                     }
             elif data_type == DataType.TRADES:
                 result = await self._client.get_kripto_trades(symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.trades:
                     trades = [
                         {
                             "price": t.price or 0.0,
                             "amount": t.amount or 0.0,
-                            "side": "unknown",
+                            "side": t.side,
                             "timestamp": t.date.isoformat() if t.date else ""
                         }
                         for t in result.trades[:20]
                     ]
             elif data_type == DataType.EXCHANGE_INFO:
                 result = await self._client.get_kripto_exchange_info()
-                if result:
-                    exchange_info = {
-                        "pairs_count": result.total_pairs,
-                        "currencies_count": result.total_currencies
-                    }
+                upstream_error = getattr(result, "error_message", None)
+                if result and result.trading_pairs:
+                    exchange_info = self._exchange_summary(
+                        result, [p.denominator for p in result.trading_pairs]
+                    )
             elif data_type == DataType.OHLC:
                 result = await self._client.get_kripto_ohlc(symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.ohlc_data:
                     ohlc = [
                         {
@@ -2101,6 +2204,7 @@ class MarketRouter:
         elif exchange == ExchangeType.COINBASE:
             if data_type == DataType.TICKER:
                 result = await self._client.get_coinbase_ticker(product_id=symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.ticker_data:
                     t = result.ticker_data[0]
                     ticker = {
@@ -2118,6 +2222,7 @@ class MarketRouter:
                     }
             elif data_type == DataType.ORDERBOOK:
                 result = await self._client.get_coinbase_orderbook(symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.orderbook:
                     ob = result.orderbook
                     orderbook = {
@@ -2130,25 +2235,27 @@ class MarketRouter:
                     }
             elif data_type == DataType.TRADES:
                 result = await self._client.get_coinbase_trades(symbol)
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.trades:
                     trades = [
                         {
                             "price": t.price or 0.0,
                             "amount": t.size or 0.0,
-                            "side": t.side or "unknown",
+                            "side": t.side.lower() if t.side else None,
                             "timestamp": t.time.isoformat() if t.time else ""
                         }
                         for t in result.trades[:20]
                     ]
             elif data_type == DataType.EXCHANGE_INFO:
                 result = await self._client.get_coinbase_exchange_info()
-                if result:
-                    exchange_info = {
-                        "products_count": result.total_pairs,
-                        "currencies_count": result.total_currencies
-                    }
+                upstream_error = getattr(result, "error_message", None)
+                if result and result.trading_pairs:
+                    exchange_info = self._exchange_summary(
+                        result, [p.quote_currency_id for p in result.trading_pairs]
+                    )
             elif data_type == DataType.OHLC:
                 result = await self._client.get_coinbase_ohlc(symbol, granularity="ONE_DAY")
+                upstream_error = getattr(result, "error_message", None)
                 if result and result.candles:
                     ohlc = [
                         {
@@ -2168,6 +2275,11 @@ class MarketRouter:
             ohlc.sort(key=lambda c: c["date"] or "")
             ohlc = ohlc[-100:]
 
+        if not any((ticker, orderbook, trades, exchange_info, ohlc)):
+            raise DataNotAvailableError(
+                f"No {data_type.value} for '{symbol}' on {source}: "
+                f"{upstream_error or 'the exchange returned nothing for this pair'}"
+            )
         return {
             "metadata": self._create_metadata(market, symbol, source),
             "data_type": data_type.value if hasattr(data_type, 'value') else str(data_type),
@@ -2250,7 +2362,8 @@ class MarketRouter:
                         # Dropping the row silently shipped `successful_count: 1`
                         # with no data at all.
                         logger.warning(f"FX quote unavailable for {sym}")
-                        failed.append(f"{sym}: no current quote available")
+                        reason = getattr(result, "error_message", None)
+                        failed.append(f"{sym}: {reason or 'no current quote available'}")
                         continue
                     # `sell` was a double lie. borsapy's get_current does not fetch a
                     # quote at all — it asks canlidoviz for a 5-day history and returns
@@ -2265,8 +2378,9 @@ class MarketRouter:
 
                     rates.append({
                         "symbol": sym,
-                        "name": result.varlik_adi or sym,
+                        "name": " / ".join(FX_ASSET_NAMES.get(sym, (result.varlik_adi or sym,))[:2]),
                         "last": result.guncel_deger,
+                        "currency": result.birim,
                         "as_of": as_of,
                         "change": result.degisim,
                         "change_percent": result.degisim_yuzde,
@@ -2290,7 +2404,9 @@ class MarketRouter:
         # A partial batch keeps its good rows, but never silently: one dead symbol
         # among five must not read as five healthy quotes.
         if failed:
-            payload["warnings"] = [f"No current quote for {f}" for f in failed]
+            payload.setdefault("warnings", []).extend(
+                f"No current quote for {f}" for f in failed
+            )
         return payload
 
     # --- Fund Data ---
@@ -2348,10 +2464,13 @@ class MarketRouter:
         symbols: List[str],
         market: MarketType,
         timeframe: str = "1d",
+        include_pivots: bool = False,
     ) -> Dict[str, Any]:
         """Several symbols' indicators in parallel."""
         async def one(s):
-            raw = await self.get_technical_analysis(s, resolve_market(market, s), timeframe)
+            raw = await self.get_technical_analysis(
+                s, resolve_market(market, s), timeframe, include_pivots=include_pivots
+            )
             raw.pop("metadata", None)
             return raw
 
@@ -2434,31 +2553,28 @@ class MarketRouter:
             return await self.get_fx_data(symbols=symbols, historical=False)
 
         if market in (MarketType.CRYPTO, MarketType.CRYPTO_TR, MarketType.CRYPTO_GLOBAL):
-            quotes = []
-            for sym in symbols:
+            async def one(sym):
                 on_btcturk = resolve_market(market, sym) == MarketType.CRYPTO_TR
                 exchange = ExchangeType.BTCTURK if on_btcturk else ExchangeType.COINBASE
-                venue = "BtcTurk" if on_btcturk else "Coinbase"
                 raw = await self.get_crypto_market(sym, exchange, DataType.TICKER)
-                ticker = raw.get("ticker") or {}
-                if not ticker:
-                    # The providers catch their own exceptions and return an empty
-                    # result carrying `error_message`, which the callers then ignored —
-                    # so a failed fetch became "this pair has no quote". They are not
-                    # the same thing, and only one of them is the caller's fault.
-                    detail = raw.get("error_message")
-                    if detail:
-                        raise RuntimeError(f"{venue} quote fetch failed for '{sym}': {detail}")
-                    raise DataNotAvailableError(f"No current quote for '{sym}' on {venue}")
-                quotes.append({"symbol": sym, **ticker})
+                return {"symbol": sym, **raw["ticker"]}
+
+            results = await asyncio.gather(*(one(s) for s in symbols), return_exceptions=True)
+            quotes = [r for r in results if not isinstance(r, Exception)]
+            failures = [f"{s}: {r}" for s, r in zip(symbols, results) if isinstance(r, Exception)]
+            if not quotes:
+                raise DataNotAvailableError("; ".join(failures))
             return {
-                "metadata": self._create_metadata(market, symbols, "exchange"),
+                "metadata": self._create_metadata(
+                    market, symbols, "exchange", successful=len(quotes), failed=len(failures),
+                    warnings=failures,
+                ),
                 "quotes": quotes,
             }
 
         raise ValueError(
             f"get_quote does not serve market '{market.value}'. "
-            "Supported: bist, us, fx, crypto_tr, crypto_global."
+            "Supported: bist, us, fx, crypto."
         )
 
     async def compare_assets(
@@ -2506,6 +2622,7 @@ class MarketRouter:
             start_date=start_date,
             end_date=end_date,
             initial_amount=initial_amount,
+            base_currency=base_currency,
         )
 
         warnings = [
@@ -2650,14 +2767,14 @@ class MarketRouter:
                                 "end_price": round(last_price, 6),
                                 "return_percent": (
                                     round(((last_price / first_price) - 1) * 100, 4)
-                                    if len(hist) >= 2 and first_price else None
+                                    if len(hist) >= 2 and first_price and last_price else None
                                 ),
                                 "days": len(hist),
                                 "requested_start": start_date,
                                 "requested_end": end_date or datetime.now().strftime('%Y-%m-%d'),
                             }
                     except Exception as e:
-                        logger.debug(f"Could not calculate custom return for {symbol}: {e}")
+                        warnings.append(f"custom_return unavailable: {e}")
 
                 # Recent trading-day prices (actual announced prices, 6-decimal).
                 # Lets callers read "yesterday"/last announced price directly from
@@ -2671,6 +2788,8 @@ class MarketRouter:
                     if rp_hist is not None and len(rp_hist) >= 1:
                         recent_rows = []
                         for date_idx, price in rp_hist['Price'].items():
+                            if not price > 0:
+                                continue  # a closed fund's last rows
                             recent_rows.append({
                                 "date": str(date_idx)[:10],
                                 "price": round(float(price), 6),
@@ -2681,11 +2800,16 @@ class MarketRouter:
                 except Exception as e:
                     logger.debug(f"Could not build recent_prices for {symbol}: {e}")
 
+                info, not_traded = self._fund_figures(info)
+                if not_traded:
+                    weekly_return = None
+                    warnings.append(not_traded)
+
                 fund_info = {
                     "code": info.get("fund_code"),
                     "name": info.get("name"),
                     "category": info.get("category"),
-                    "company": info.get("founder"),
+                    "company": info.get("founder") or None,
                     "price": info.get("price"),
                     "total_assets": info.get("fund_size"),
                     "investor_count": info.get("investor_count"),
@@ -2714,6 +2838,28 @@ class MarketRouter:
                     "buy_valor_days": info.get("buy_valor"),
                     "sell_valor_days": info.get("sell_valor"),
                 }
+
+                if include_performance:
+                    try:
+                        window = (
+                            {"start": start_date, "end": end_date} if start_date
+                            else {"period": "1y"}
+                        )
+                        prices = (await run_blocking(fund.history, **window))["Price"]
+                        prices = prices[prices > 0]
+                        if len(prices) > 100:
+                            # The last price of each week, under its own date.
+                            weeks = prices.groupby(prices.index.to_period("W"))
+                            prices = prices.loc[[week.index[-1] for _, week in weeks]]
+                            warnings.append("performance_history shows the last price of each week.")
+                        performance = [
+                            {"date": str(day)[:10], "price": round(float(price), 6)}
+                            for day, price in prices.items()
+                        ]
+                        if not performance:
+                            warnings.append("TEFAS has no prices in the requested window.")
+                    except Exception as e:
+                        warnings.append(f"Price history unavailable: {e}")
 
                 # Portfolio allocation, via borsapy >=0.11.0.
                 # Not info["allocation"] — that stays None; it belongs to the
@@ -2832,12 +2978,7 @@ class MarketRouter:
 
                 # Enrich with company names from KAP's cached list (borsapy returns
                 # bare tickers). Names are a nicety; a KAP miss must not drop the row.
-                names = {}
-                try:
-                    companies = await self._client.kap_provider.get_all_companies()
-                    names = {c.ticker_kodu: c.sirket_adi for c in companies}
-                except Exception as e:
-                    logger.warning(f"Could not load KAP names for index components: {e}")
+                names = await self._kap_names()
 
                 for s in (symbols or []):
                     components.append({
@@ -2850,18 +2991,37 @@ class MarketRouter:
 
         elif market == MarketType.US:
             source = "yfinance"
-            result = await self._client.get_us_index_info(code)
-            if result and result.get("index"):
-                idx = result["index"]
-                index_info = {
-                    "code": idx.get("symbol"),
-                    "name": idx.get("name"),
-                    "market": "us",
-                    "value": idx.get("value"),
-                    "change": idx.get("change"),
-                    "change_percent": idx.get("change_percent"),
-                    "components_count": idx.get("components_count")
-                }
+            idx = await self._client.get_us_index_info(code.strip().upper()) or {}
+            value, previous = idx.get("current_price"), idx.get("previous_close")
+            if value is None:
+                raise DataNotAvailableError(
+                    f"No data for index '{code}'"
+                    + (f": {idx['error']}" if idx.get("error") else "")
+                    + ". Use a Yahoo index code such as ^GSPC, ^NDX, ^DJI, or an ETF "
+                    "such as SPY or QQQ."
+                )
+            index_info = {
+                "code": idx.get("ticker"),
+                "name": idx.get("name"),
+                "description": idx.get("description") or None,
+                "market": "us",
+                "value": value,
+                "change": round(value - previous, 4) if previous else None,
+                "change_percent": idx.get("change_percent"),
+                "previous_close": previous,
+                "high": idx.get("day_high"),
+                "low": idx.get("day_low"),
+                "week_52_high": idx.get("fifty_two_week_high"),
+                "week_52_low": idx.get("fifty_two_week_low"),
+                "ytd_return": idx.get("ytd_return"),
+                "return_1y": idx.get("yearly_return"),
+                "components_count": idx.get("approx_companies") or None,
+            }
+            if include_components:
+                warnings.append(
+                    "Constituents are published for BIST indices only; the count above is "
+                    "approximate."
+                )
 
         result = {
             "metadata": self._create_metadata(market, code, source),
@@ -2927,39 +3087,81 @@ class MarketRouter:
 
         return peers[: self._MAX_PEERS], sector_index
 
-    # borsapy's screener returns one column per requested filter, with a stable id
-    # per criterion. Asking for all three gives every BIST stock's valuation in a
-    # single request -- fanning out Ticker.info per peer instead took ~50s.
-    _SCREENER_MARKET_CAP = "criteria_8"   # million TRY
-    _SCREENER_PE = "criteria_28"
-    _SCREENER_PB = "criteria_30"
-
     async def _fetch_bist_metrics(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
-        """Fetch valuation metrics for BIST tickers via one bulk screener call."""
-        import borsapy as bp
-        loop = asyncio.get_event_loop()
+        """Valuation of several BIST tickers from the screener's market-wide table.
 
-        df = await loop.run_in_executor(
-            None,
-            lambda: bp.screen_stocks(pe_min=0, pb_min=0, market_cap_min=0)
-        )
-        if df is None or df.empty:
-            return {}
-
-        wanted = set(symbols)
-        metrics = {}
-        for _, row in df.iterrows():
-            sym = row.get("symbol")
-            if sym not in wanted:
-                continue
-            mcap = row.get(self._SCREENER_MARKET_CAP)
-            metrics[sym] = {
+        Loss-makers are included: asking the screener for P/E >= 0 used to drop them from
+        their own sector.
+        """
+        rows = await self._client.bist_screener.metrics(symbols, ["market_cap", "pe", "pb"])
+        return {
+            symbol: {
                 "name": row.get("name"),
-                "market_cap": float(mcap) * 1_000_000 if mcap else None,
-                "pe_ratio": row.get(self._SCREENER_PE),
-                "pb_ratio": row.get(self._SCREENER_PB),
+                "market_cap": row.get("market_cap"),
+                "pe_ratio": row.get("pe"),
+                "pb_ratio": row.get("pb"),
             }
-        return metrics
+            for symbol, row in rows.items()
+        }
+
+    # Yahoo lists the same company again under its over-the-counter lines.
+    _MIN_PEER_CAP = 300_000_000   # USD; below it the medians describe shells, not peers
+    _US_EXCHANGES = {"NMS", "NYQ", "NGM", "NCM", "ASE", "BTS", "PCX"}
+
+    async def _us_sector_peers(self, target: str) -> tuple:
+        """(sector, industry, peers) from Yahoo's screener, largest first."""
+        ticker = self._client.yfinance_provider._get_ticker(target, market="US")
+        info = await run_blocking(lambda: dict(ticker.info or {}))
+        sector, industry = info.get("sector"), info.get("industry")
+        if not sector:
+            raise DataNotAvailableError(
+                f"No sector is published for '{target}'; it may be an ETF, an index or an "
+                "unknown symbol"
+            )
+        rows: Dict[str, Dict[str, Any]] = {}
+        for field, value in (("industry", industry), ("sector", sector)):
+            # Fewer than five listed peers is not a comparison; widen to the sector.
+            if not value or len(rows) >= 5:
+                continue
+            found = await self._client.yfscreen_provider.screen_securities(
+                custom_filters=[
+                    ["eq", [field, value]], ["gt", ["intradaymarketcap", self._MIN_PEER_CAP]]
+                ],
+                limit=100,
+            )
+            if found.get("error_message"):
+                raise RuntimeError(f"Peer lookup failed: {found['error_message']}")
+            for row in found["results"]:
+                # Preferred shares, warrants and units come without a market cap.
+                if (row["market_cap"] and row["exchange"] in self._US_EXCHANGES
+                        and len(rows) < self._MAX_PEERS):
+                    rows.setdefault(row["ticker"], row)
+        peers = [
+            {
+                "symbol": symbol,
+                "name": row["name"],
+                "market_cap": row["market_cap"],
+                "pe_ratio": row["pe_ratio"],
+                "pb_ratio": row["price_to_book"],
+                "dividend_yield": row["dividend_yield"],
+                "change_percent": row["change_percent"],
+                "is_target": symbol == target,
+            }
+            for symbol, row in rows.items()
+        ]
+        if not any(p["is_target"] for p in peers):
+            same_currency = info.get("financialCurrency") == info.get("currency")
+            peers.append({
+                "symbol": target,
+                "name": info.get("shortName") or info.get("longName"),
+                "market_cap": info.get("marketCap"),
+                "pe_ratio": info.get("trailingPE"),
+                "pb_ratio": info.get("priceToBook") if same_currency else None,
+                "dividend_yield": info.get("dividendYield"),
+                "change_percent": info.get("regularMarketChangePercent"),
+                "is_target": True,
+            })
+        return sector, industry, peers
 
     async def get_sector_comparison(
         self,
@@ -2971,11 +3173,9 @@ class MarketRouter:
         sector = None
         industry = None
         peers = []
-        avg_pe = None
-        avg_pb = None
 
         if market == MarketType.BIST:
-            source = "borsapy"
+            source = "isyatirim"
             target = symbol.upper().strip()
 
             # Peers come from the BIST sector index the stock actually belongs to.
@@ -2996,48 +3196,34 @@ class MarketRouter:
                     "is_target": sym == target,
                 })
 
-            peers.sort(key=lambda p: p.get("market_cap") or 0, reverse=True)
-
-            # Median, not mean. A sector index routinely contains one peer trading at
-            # a P/E in the thousands (post-loss recovery), and a mean over that is not
-            # a number anyone should compare against.
-            import statistics
-
-            pes = [p["pe_ratio"] for p in peers if p.get("pe_ratio") and p["pe_ratio"] > 0]
-            pbs = [p["pb_ratio"] for p in peers if p.get("pb_ratio") and p["pb_ratio"] > 0]
-            avg_pe = round(statistics.median(pes), 2) if pes else None
-            avg_pb = round(statistics.median(pbs), 2) if pbs else None
-
         elif market == MarketType.US:
-            result = await self._client.get_us_sector_comparison([symbol])
-            if result:
-                sector = result.get("sector")
-                industry = result.get("industry")
-                avg_pe = result.get("sector_avg_pe")
-                avg_pb = result.get("sector_avg_pb")
-                if result.get("peers"):
-                    for p in result["peers"]:
-                        peers.append({
-                            "symbol": p.get("symbol"),
-                            "name": p.get("name"),
-                            "market_cap": p.get("market_cap"),
-                            "pe_ratio": p.get("pe_ratio"),
-                            "pb_ratio": p.get("pb_ratio"),
-                            "roe": p.get("roe"),
-                            "dividend_yield": p.get("dividend_yield"),
-                            "change_percent": p.get("change_percent")
-                        })
+            sector, industry, peers = await self._us_sector_peers(symbol.upper().strip())
+
+        if not peers:
+            raise DataNotAvailableError(
+                f"No sector peers for '{symbol}': it belongs to none of the BIST sector "
+                f"indices ({', '.join(self._SECTOR_INDICES)}), or the symbol is unknown"
+            )
+        peers.sort(key=lambda p: p.get("market_cap") or 0, reverse=True)
+
+        # Median, not mean. A sector index routinely contains one peer trading at a P/E in
+        # the thousands (post-loss recovery), and a mean over that is not a number anyone
+        # should compare against. Losses are left out of it: a negative P/E is not cheap.
+        import statistics
+
+        def median(key: str) -> Optional[float]:
+            values = [p[key] for p in peers if p.get(key) and p[key] > 0]
+            return round(statistics.median(values), 2) if values else None
 
         return {
             "metadata": self._create_metadata(market, symbol, source),
             "symbol": symbol.upper(),
             "sector": sector,
             "industry": industry,
-            "sector_median_pe": avg_pe,
-            "sector_median_pb": avg_pb,
+            "sector_median_pe": median("pe_ratio"),
+            "sector_median_pb": median("pb_ratio"),
             "peers": peers
         }
-
 
     # --- News Detail (Phase 2) ---
 
@@ -3126,6 +3312,32 @@ class MarketRouter:
 
     # --- Fund Comparison (Phase 5) ---
 
+    async def screen_funds(self, **query) -> Dict[str, Any]:
+        result = await self._client.fund_screener.screen(**query)
+        return {
+            "metadata": {
+                "source": "tefas", "timestamp": datetime.now().isoformat(),
+                "fund_type": query.get("fund_type"), "category_filter": query.get("category"),
+                "sort_by": query.get("sort_by"),
+            },
+            **result,
+        }
+
+    @staticmethod
+    def _fund_figures(info: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+        """A closed fund's figures come back as zeros; a zero price reads as -100% overnight."""
+        if info.get("price"):
+            return info, None
+        figures = {
+            key: None if isinstance(value, (int, float)) else value for key, value in info.items()
+        }
+        status = info.get("tefas_status")
+        return figures, (
+            "TEFAS publishes no current price for this fund"
+            + (f" (status: {status})" if status else "")
+            + "; it has probably been closed or merged, so its returns are left out."
+        )
+
     async def compare_funds(
         self,
         fund_codes: List[str],
@@ -3163,23 +3375,28 @@ class MarketRouter:
 
                     # Calculate custom range return if dates provided
                     custom_return = None
+                    info, not_traded = self._fund_figures(info)
+                    if not_traded:
+                        weekly_return = None
+                        warnings.append(f"{fund_code.upper()}: {not_traded}")
+
                     if start_date:
                         try:
                             hist = await run_blocking(
                                 fund.history, start=start_date, end=end_date
                             )
-                            if hist is not None and len(hist) >= 2:
+                            if hist is not None and len(hist) >= 2 and hist['Price'].iloc[-1] > 0:
                                 first_price = hist['Price'].iloc[0]
                                 last_price = hist['Price'].iloc[-1]
                                 custom_return = round(((last_price / first_price) - 1) * 100, 2)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            warnings.append(f"{fund_code}: custom_return unavailable: {e}")
 
                     funds.append({
                         "code": info.get("fund_code"),
                         "name": info.get("name"),
                         "category": info.get("category"),
-                        "company": info.get("founder"),
+                        "company": info.get("founder") or None,
                         "price": info.get("price"),
                         "daily_return": info.get("daily_return"),
                         "weekly_return": weekly_return,
@@ -3198,6 +3415,8 @@ class MarketRouter:
                 warnings.append(f"{fund_code}: {str(e)}")
                 logger.warning(f"Error fetching fund {fund_code}: {e}")
 
+        if not funds:
+            raise DataNotAvailableError("; ".join(warnings) or "No fund codes given")
         return {
             "metadata": self._create_metadata(
                 MarketType.FUND, fund_codes, source,
@@ -3478,19 +3697,19 @@ class MarketRouter:
         elif action == "datagroups":
             if category_id is None:
                 raise ValueError("category_id is required for action='datagroups'")
-            payload = await p.get_datagroups(category_id)
+            payload = await p.get_datagroups(category_id, limit)
         elif action == "series_list":
             if not datagroup_code:
                 raise ValueError("datagroup_code is required for action='series_list'")
-            payload = await p.get_series_list(datagroup_code)
+            payload = await p.get_series_list(datagroup_code, limit)
         elif action == "search":
             if not keyword:
                 raise ValueError("keyword is required for action='search'")
-            payload = await p.search(keyword, scope=scope or "all", lang=lang or "TR", limit=limit or 200)
+            payload = await p.search(keyword, scope or "all", lang or "TR", limit)
         elif action == "search_server":
             if not keyword:
                 raise ValueError("keyword is required for action='search_server'")
-            payload = await p.search_server(keyword, limit=limit or 100)
+            payload = await p.search_server(keyword, limit)
         elif action == "series_info":
             if not series_code:
                 raise ValueError("series_code is required for action='series_info'")
@@ -3538,6 +3757,7 @@ class MarketRouter:
                 frequency=frequency,
                 aggregation=aggregation,
                 formula=formula,
+                decimals=decimals,
                 limit=limit,
             )
         else:
@@ -3556,74 +3776,39 @@ class MarketRouter:
         market: MarketType
     ) -> Dict[str, Any]:
         """Get screener help with presets and filter documentation. Returns raw dict."""
-        source = "yfscreen" if market == MarketType.US else "borsapy"
-        presets = []
-        filters = []
-        operators = ["eq", "gt", "lt", "btwn"]
-        examples = []
+        def as_text(filters: Any) -> Optional[str]:
+            return json.dumps(filters, ensure_ascii=False) if filters else None
 
-        if market == MarketType.US:
-            preset_result = await self._client.get_us_screener_presets()
-            if preset_result and preset_result.get("presets"):
-                for p in preset_result["presets"]:
-                    presets.append({
-                        "name": p.get("name", ""),
-                        "description": p.get("description", ""),
-                        "filters": p.get("filters"),
-                        "security_type": p.get("security_type")
-                    })
-
-            filter_result = await self._client.get_us_screener_filter_docs()
-            if filter_result and filter_result.get("filters"):
-                for f in filter_result["filters"]:
-                    filters.append({
-                        "field": f.get("field", ""),
-                        "description": f.get("description", ""),
-                        "operators": f.get("operators", operators),
-                        "examples": f.get("examples"),
-                        "value_type": f.get("value_type")
-                    })
-
-            examples = [
-                '[["eq", ["sector", "Technology"]]]',
-                '[["gt", ["intradaymarketcap", 10000000000]]]',
-                '[["lt", ["pegratio", 1]]]'
+        if market == MarketType.BIST:
+            source, docs = "isyatirim", self._client.bist_screener.documentation()
+            presets, filters, examples = docs["presets"], docs["filters"], docs["examples"]
+            notes = [
+                "gt and lt are inclusive. A stock without a value for a field never matches a "
+                "filter on it.",
             ]
-
-        elif market == MarketType.BIST:
-            preset_result = await self._client.get_bist_screener_presets()
-            if preset_result and preset_result.get("presets"):
-                for p in preset_result["presets"]:
-                    presets.append({
-                        "name": p.get("name", ""),
-                        "description": p.get("description", ""),
-                        "filters": p.get("filters")
-                    })
-
-            filter_result = await self._client.get_bist_screener_filter_docs()
-            if filter_result and filter_result.get("filters"):
-                for f in filter_result["filters"]:
-                    filters.append({
-                        "field": f.get("field", ""),
-                        "description": f.get("description", ""),
-                        "operators": f.get("operators", operators),
-                        "examples": f.get("examples"),
-                        "value_type": f.get("value_type")
-                    })
-
-            examples = [
-                "sector == 'Bankacilik'",
-                "market_cap > 10000000000",
-                "pe_ratio < 15"
+        else:
+            source, provider = "yfscreen", self._client.yfscreen_provider
+            presets = [
+                {"name": name, "security_type": p.get("security_type", "equity"),
+                 "description": p["description"], "filters": p["filters"]}
+                for name, p in provider.PRESET_FILTERS.items()
+            ]
+            filters = await run_blocking(provider.documented_fields)
+            docs = provider.get_filter_documentation()
+            examples = [as_text(e) for e in docs["examples"].values()]
+            notes = [
+                f"Sectors: {', '.join(docs['sectors'])}.",
+                "Percentages are plain numbers (5 means 5%). region=us is added by itself. "
+                "For etf and mutualfund pass security_type.",
             ]
 
         return {
-            "metadata": self._create_metadata(market, ["help"], source),
+            "metadata": self._create_metadata(market, ["help"], source, warnings=notes),
             "market": market.value,
-            "presets": presets,
+            "presets": [{**p, "filters": as_text(p.get("filters"))} for p in presets],
             "filters": filters,
-            "operators": operators,
-            "example_queries": examples
+            "operators": ["eq", "gt", "lt", "btwn"],
+            "example_custom_filters": examples,
         }
 
     # --- Regulations (Phase 9) ---

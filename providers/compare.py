@@ -62,11 +62,15 @@ def compute_comparison(
     start_date: str,
     end_date: str,
     initial_amount: Optional[float] = None,
+    base_currency: str = "TRY",
 ) -> List[Dict[str, Any]]:
     """Price every asset at both endpoints and express the move in TRY and USD.
 
     `usdtry` is the FX series used for conversion. It is read at each asset's OWN
     endpoint dates, which is why it is passed whole rather than as two scalars.
+
+    `initial_amount` is denominated in `base_currency`: 1,000 with base USD is a
+    thousand dollars, not a thousand lira.
     """
     rows: List[Dict[str, Any]] = []
 
@@ -103,11 +107,17 @@ def compute_comparison(
         }
 
         if initial_amount is not None:
-            row["end_value_try"] = initial_amount * (1 + row["return_try"])
-            # The dollar value of the same opening stake, grown at the dollar return.
-            row["end_value_usd"] = (initial_amount / fx_start) * (1 + row["return_usd"])
+            # One opening stake, expressed in both currencies on the day it was
+            # invested, each grown at its own currency's return.
+            if base_currency == "USD":
+                stake_try, stake_usd = initial_amount * fx_start, initial_amount
+            else:
+                stake_try, stake_usd = initial_amount, initial_amount / fx_start
+            row["end_value_try"] = stake_try * (1 + row["return_try"])
+            row["end_value_usd"] = stake_usd * (1 + row["return_usd"])
 
         rows.append(row)
 
-    rows.sort(key=lambda r: r["return_try"], reverse=True)
+    sort_key = "return_usd" if base_currency == "USD" else "return_try"
+    rows.sort(key=lambda r: r[sort_key], reverse=True)
     return rows

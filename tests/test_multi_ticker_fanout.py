@@ -106,12 +106,19 @@ def test_earnings_single_keeps_flat_shape():
 
 # --- get_financial_statements ---
 
-def _statements_payload(symbol, period_str, last_n=None):
-    return {"tablo": [{"Kalem": "Toplam Varlıklar", "2025/12": 100.0, "2024/12": 90.0}]}
+def _statements_router():
+    async def load(symbol, quarterly, count):
+        return {"consolidated": True, "statements": {"balance": {
+            "periods": ["2025", "2024"], "data": {"TOPLAM VARLIKLAR": [100.0, 90.0]},
+        }}}
+
+    router = _router_with_client()
+    router._client.bist_statements = SimpleNamespace(load=load)
+    return router
 
 
 def test_financial_statements_multi_returns_all_symbols():
-    router = _router_with_client(get_bilanco=_statements_payload)
+    router = _statements_router()
     res = asyncio.run(router.get_financial_statements(
         ["GARAN", "AKBNK"], MarketType.BIST, StatementType.BALANCE, PeriodType.ANNUAL))
 
@@ -121,11 +128,11 @@ def test_financial_statements_multi_returns_all_symbols():
     assert symbols == ["GARAN", "AKBNK"]
     for d in res["data"]:
         assert d["statements"][0]["statement_type"] == "balance"
-        assert d["statements"][0]["data"]["Toplam Varlıklar"] == [100.0, 90.0]
+        assert d["statements"][0]["data"]["TOPLAM VARLIKLAR"] == [100.0, 90.0]
 
 
 def test_financial_statements_single_keeps_flat_shape():
-    router = _router_with_client(get_bilanco=_statements_payload)
+    router = _statements_router()
     res = asyncio.run(router.get_financial_statements(
         "GARAN", MarketType.BIST, StatementType.BALANCE, PeriodType.ANNUAL))
 

@@ -1249,7 +1249,9 @@ class IsYatirimProvider:
         if not ms:
             return None
         try:
-            return datetime.fromtimestamp(ms / 1000, tz=ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d")
+            day = datetime.fromtimestamp(ms / 1000, tz=ZoneInfo("Europe/Istanbul"))
+            # An action without a date is stamped 0001-01-01.
+            return day.strftime("%Y-%m-%d") if day.year > 1900 else None
         except (ValueError, OSError):
             return None
 

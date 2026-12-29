@@ -3,6 +3,7 @@ Coinbase Provider
 This module is responsible for all interactions with the
 Coinbase API, including fetching global cryptocurrency market data.
 """
+import asyncio
 import httpx
 import logging
 import time
@@ -37,7 +38,11 @@ class CoinbaseProvider:
                 'User-Agent': 'BorsaMCP/1.0'
             }
             
-            response = await self._http_client.get(url, headers=headers, params=params or {})
+            for wait in (1, 2, 4, None):
+                response = await self._http_client.get(url, headers=headers, params=params or {})
+                if response.status_code != 429 or wait is None:
+                    break
+                await asyncio.sleep(wait)
             response.raise_for_status()
             
             data = response.json()
@@ -397,47 +402,16 @@ class CoinbaseProvider:
         """
         try:
             import pandas as pd
-            from datetime import datetime, timedelta
+            from datetime import datetime, timedelta, timezone
             
-            # Map user-friendly resolution to Coinbase granularity
-            granularity_map = {
-                "1M": "ONE_MINUTE",
-                "5M": "FIVE_MINUTE", 
-                "15M": "FIFTEEN_MINUTE",
-                "30M": "THIRTY_MINUTE",
-                "1H": "ONE_HOUR",
-                "4H": "FOUR_HOUR",
-                "6H": "SIX_HOUR",
-                "1D": "ONE_DAY"
-                # Note: ONE_WEEK is not supported by Coinbase API
-            }
-            
-            coinbase_granularity = granularity_map.get(granularity, granularity)
-            
-            # Handle unsupported granularity
-            if granularity == "1W":
-                return CoinbaseTeknikAnalizSonucu(
-                    product_id=product_id,
-                    analiz_tarihi=datetime.utcnow(),
-                    granularity=granularity,
-                    error_message="Weekly (1W) granularity is not supported by Coinbase API. Use 1D instead."
-                )
-            
-            # Fetch 6 months of data for technical analysis (need enough for 200-SMA)
-            end_time = datetime.utcnow()
-            
-            # Adjust start time based on granularity (Coinbase has 350 candles limit)
-            if granularity in ["1M", "5M"]:
-                start_time = end_time - timedelta(days=7)  # 1 week for 1M/5M (max ~2016 candles for 1M)
-            elif granularity in ["15M", "30M"]:
-                start_time = end_time - timedelta(days=14)  # 2 weeks for 15M/30M 
-            elif granularity in ["1H"]:
-                start_time = end_time - timedelta(days=14)  # 2 weeks for 1H (~336 candles)
-            elif granularity in ["4H", "6H"]:
-                start_time = end_time - timedelta(days=60)  # 2 months for 4H/6H (~360 candles for 4H)
-            else:
-                start_time = end_time - timedelta(days=300)  # ~10 months for daily (~300 candles)
-            
+            # 300 candles: enough for SMA 200, and under Coinbase's cap of 350.
+            seconds = {
+                "ONE_MINUTE": 60, "FIVE_MINUTE": 300, "FIFTEEN_MINUTE": 900,
+                "THIRTY_MINUTE": 1800, "ONE_HOUR": 3600, "FOUR_HOUR": 14400, "ONE_DAY": 86400,
+            }[granularity]
+            end_time = datetime.now(timezone.utc)
+            start_time = end_time - timedelta(seconds=300 * seconds)
+
             # Convert to Unix timestamps (seconds since epoch) - Coinbase requirement
             start_timestamp = str(int(start_time.timestamp()))
             end_timestamp = str(int(end_time.timestamp()))
@@ -447,7 +421,7 @@ class CoinbaseProvider:
                 product_id=product_id,
                 start=start_timestamp,
                 end=end_timestamp,
-                granularity=coinbase_granularity
+                granularity=granularity
             )
             
             if ohlc_result.error_message or not ohlc_result.candles:
@@ -491,6 +465,8 @@ class CoinbaseProvider:
             # === TECHNICAL INDICATOR CALCULATIONS ===
             
             # Moving Averages
+            df['sma_5'] = df['close'].rolling(window=5).mean()
+            df['sma_10'] = df['close'].rolling(window=10).mean()
             df['sma_20'] = df['close'].rolling(window=20).mean()
             df['sma_50'] = df['close'].rolling(window=50).mean()
             df['sma_100'] = df['close'].rolling(window=100).mean()
@@ -527,6 +503,8 @@ class CoinbaseProvider:
                 sma_20=float(latest['sma_20']) if pd.notna(latest['sma_20']) else None,
                 sma_50=float(latest['sma_50']) if pd.notna(latest['sma_50']) else None,
                 sma_100=float(latest['sma_100']) if pd.notna(latest['sma_100']) else None,
+                sma_5=float(latest['sma_5']) if pd.notna(latest['sma_5']) else None,
+                sma_10=float(latest['sma_10']) if pd.notna(latest['sma_10']) else None,
                 sma_200=float(latest['sma_200']) if pd.notna(latest['sma_200']) else None,
                 ema_12=float(latest['ema_12']) if pd.notna(latest['ema_12']) else None,
                 ema_26=float(latest['ema_26']) if pd.notna(latest['ema_26']) else None
