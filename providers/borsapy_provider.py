@@ -6,6 +6,7 @@ Includes BIST stock screener functionality.
 """
 import borsapy as bp
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
 import pandas as pd
 import datetime
@@ -150,6 +151,14 @@ class BorsapyProvider:
         fast_info = ticker.fast_info
         info = ticker.info
 
+        # Each of these sources can take over ten seconds, so they run side by side. The
+        # quote goes first: both need it, and an unknown symbol stops here.
+        info.get('last')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_yield = pool.submit(info.get, 'dividendYield')
+            self._safe_getattr(fast_info, 'market_cap')
+        dividend_yield = pending_yield.result()
+
         # Attribute access for FastInfo, .get() for Info.
         return HizliBilgi(
             symbol=symbol,
@@ -172,7 +181,7 @@ class BorsapyProvider:
             price_to_book=self._safe_getattr(fast_info, 'pb_ratio') or info.get('priceToBook'),
             fifty_two_week_high=self._safe_getattr(fast_info, 'year_high') or info.get('fiftyTwoWeekHigh'),
             fifty_two_week_low=self._safe_getattr(fast_info, 'year_low') or info.get('fiftyTwoWeekLow'),
-            dividend_yield=info.get('dividendYield') or info.get('dividend_yield'),
+            dividend_yield=dividend_yield,
             return_on_equity=info.get('returnOnEquity') or info.get('roe'),
         )
 

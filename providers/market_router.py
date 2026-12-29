@@ -562,10 +562,13 @@ class MarketRouter:
 
         if market == MarketType.BIST:
             single, batch = self._client.get_hizli_bilgi, self._client.get_hizli_bilgi_multi
-            names = await self._kap_names()
         else:
             single, batch = self._client.get_us_quick_info, self._client.get_us_quick_info_multi
-            names = {}
+
+        async def with_names(request):
+            if market != MarketType.BIST:
+                return await request, {}
+            return await asyncio.gather(request, self._kap_names())
 
         def as_dict(result):
             if result is None or isinstance(result, dict):
@@ -580,7 +583,8 @@ class MarketRouter:
             return item.get("hizli_bilgi") or item.get("bilgiler")
 
         if is_multi:
-            result = as_dict(await batch(symbol_list))
+            result, names = await with_names(batch(symbol_list))
+            result = as_dict(result)
             for item in result.get("data") or []:
                 info = info_of(item)
                 if info:
@@ -589,7 +593,8 @@ class MarketRouter:
             if result.get("error"):
                 warnings.append(str(result["error"]))
         else:
-            result = as_dict(await single(symbol_list[0]))
+            result, names = await with_names(single(symbol_list[0]))
+            result = as_dict(result)
             info = info_of(result)
             if info:
                 results.append(self._quote_row(info, symbol_list[0], market, names))
