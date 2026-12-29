@@ -23,7 +23,7 @@ dependencies = [
     "markitdown>=0.1.10",
     "openpyxl>=3.1.5",
     "requests>=2.34.2",
-    "borsapy>=0.15.0",
+    "borsapy>=0.15.1",
     "yfscreen>=0.1.2",
 ]
 
