@@ -160,9 +160,9 @@ async def test_live_golden_values():
     p = FredCpiProvider()
 
     us = await p.get_index_series("us")
-    out = await p.calculate_inflation(
-        "us", 2010, 1, int(us.last_month[:4]), int(us.last_month[5:7]), 100.0
-    )
+    # Fixed end months: published values are final, "the latest month" moves away.
+    assert us.last_month >= "2026-05"
+    out = await p.calculate_inflation("us", 2010, 1, 2026, 5, 100.0)
     assert out["calculation"]["final_value"] == pytest.approx(154.66, abs=1.0)
 
     # BLS never published the October 2025 CPI (US government shutdown), so any
@@ -170,10 +170,9 @@ async def test_live_golden_values():
     assert any("2025-10" in w for w in out["warnings"])
 
     eu = await p.get_index_series("eu")
-    out = await p.calculate_inflation(
-        "eu", 2010, 1, int(eu.last_month[:4]), int(eu.last_month[5:7]), 100.0
-    )
-    assert out["calculation"]["final_value"] == pytest.approx(145.01, abs=1.0)
+    assert eu.last_month >= "2026-05"
+    out = await p.calculate_inflation("eu", 2010, 1, 2026, 5, 100.0)
+    assert out["calculation"]["final_value"] == pytest.approx(145.01, abs=0.05)
     assert out["currency"] == "EUR"
 
 

@@ -31,29 +31,14 @@ class BtcTurkProvider:
         self._last_exchange_info_fetch: float = 0
     
     def _convert_resolution_to_minutes(self, resolution: str) -> int:
-        """Convert resolution string to minutes for Graph API."""
-        resolution = resolution.upper()
-        
-        if resolution == "1M":
-            return 1
-        elif resolution == "5M":
-            return 5
-        elif resolution == "15M":
-            return 15
-        elif resolution == "30M":
-            return 30
-        elif resolution == "1H":
-            return 60
-        elif resolution == "4H":
-            return 240
-        elif resolution == "1D":
-            return 1440
-        elif resolution == "1W":
-            return 10080
-        else:
-            # Default to 1 day for unknown resolutions
-            return 1440
-    
+        """Minutes per candle, as the Graph API wants them."""
+        minutes = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "1H": 60, "4H": 240,
+                   "1D": 1440, "1W": 10080}.get(resolution.upper())
+        if minutes is None:
+            # Defaulting to a day here once answered "1 hour" with daily candles.
+            raise ValueError(f"Unknown candle resolution '{resolution}'")
+        return minutes
+
     def _parse_datetime_input(self, date_str: Union[str, int, None]) -> Optional[int]:
         """
         Parse datetime input to Unix timestamp.
@@ -404,7 +389,8 @@ class BtcTurkProvider:
                     date=trade.get('date'),
                     tid=trade.get('tid'),
                     price=float(trade.get('price', 0)),
-                    amount=float(trade.get('amount', 0))
+                    amount=float(trade.get('amount', 0)),
+                    side=trade.get('side')
                 )
                 trades.append(trade_obj)
             
@@ -669,9 +655,10 @@ class BtcTurkProvider:
             
             current_time = datetime.now().replace(microsecond=0)
             
-            # Get 6 months of data for technical analysis (need 200 periods for SMA200)
+            # 300 candles: enough for SMA 200 and for the EMAs to settle.
             to_timestamp = int(time.time())
-            from_timestamp = to_timestamp - (180 * 24 * 60 * 60)  # 6 months ago
+            candle_minutes = self._convert_resolution_to_minutes(resolution)
+            from_timestamp = to_timestamp - 300 * candle_minutes * 60
             
             # Get kline data for analysis
             kline_result = await self.get_kline(symbol, resolution, from_timestamp, to_timestamp)

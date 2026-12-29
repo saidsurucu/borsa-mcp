@@ -15,6 +15,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from providers.blocking import offloaded, run_blocking
+from providers.bist_screener import BistScreener
+from providers.bist_statements import BistStatements
 from providers.borsapy_bond_provider import BorsapyBondProvider
 from providers.borsapy_provider import BorsapyProvider
 from providers.isyatirim_provider import IsYatirimProvider
@@ -59,14 +61,11 @@ def _slow_upstream(*args, **kwargs):
         "get_sirket_bilgileri", "get_hizli_bilgi", "get_finansal_veri",
         "get_analist_verileri", "get_temettu_ve_aksiyonlar", "get_kazanc_takvimi",
         "get_pivot_points")],
-    *[(BorsapyProvider, m, ("THYAO", "annual")) for m in (
-        "get_bilanco", "get_kar_zarar", "get_nakit_akisi")],
     *[(YahooFinanceProvider, m, ("AAPL",)) for m in (
         "get_sirket_bilgileri", "get_hizli_bilgi", "get_finansal_veri",
         "get_analist_verileri", "get_temettu_ve_aksiyonlar", "get_kazanc_takvimi",
         "get_pivot_points")],
-    *[(YahooFinanceProvider, m, ("AAPL", "annual")) for m in (
-        "get_bilanco", "get_kar_zarar", "get_nakit_akisi")],
+    (YahooFinanceProvider, "get_statements", ("AAPL", ["balance"], False)),
 ])
 async def test_slow_ticker_calls_do_not_freeze_the_loop(provider_cls, method, args):
     provider = provider_cls()
@@ -80,7 +79,10 @@ async def test_slow_ticker_calls_do_not_freeze_the_loop(provider_cls, method, ar
     ("borsapy.Bond", lambda: BorsapyBondProvider().get_tahvil_faizleri()),
     ("borsapy.risk_free_rate", lambda: BorsapyBondProvider().get_10y_tahvil_faizi()),
     ("borsapy.Ticker", lambda: IsYatirimProvider().get_finansal_oranlar("THYAO")),
-    ("borsapy.Screener", lambda: BorsapyProvider().screen_stocks(preset="value_stocks")),
+    ("providers.bist_screener.get_screener_provider",
+     lambda: BistScreener().screen("value_stocks", None, 5)),
+    ("providers.bist_statements.get_isyatirim_provider",
+     lambda: BistStatements().load("THYAO", False)),
 ])
 async def test_other_slow_borsapy_entry_points_do_not_freeze_the_loop(target, make):
     with patch(target, side_effect=_slow_upstream):

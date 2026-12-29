@@ -1,12 +1,12 @@
 """
 Borsapy FX Provider
 Primary provider for currency, precious metals, and commodity data via borsapy library.
-Includes legacy fallback for assets not available in borsapy (WTI, diesel, gasoline, lpg).
+WTI comes from Yahoo Finance; diesel, gasoline and LPG from the legacy doviz.com scraper.
 """
 import logging
 import httpx
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 import borsapy as bp
 
 from models import (
@@ -24,7 +24,10 @@ class BorsapyFXProvider:
     """Currency, metals, and commodities via borsapy FX class with legacy fallback."""
 
     # Assets that require legacy dovizcom fallback (not available in borsapy)
-    FALLBACK_ASSETS = {"WTI", "diesel", "gasoline", "lpg"}
+    FALLBACK_ASSETS = {"diesel", "gasoline", "lpg"}
+
+    # Served from Yahoo Finance futures. doviz.com's API now answers 401 for WTI.
+    YAHOO_ASSETS = {"WTI"}
 
     # Map old asset names to borsapy names
     ASSET_MAPPING = {
@@ -121,10 +124,18 @@ class BorsapyFXProvider:
         """Run a blocking borsapy call off the event loop so it doesn't stall the server."""
         return await run_blocking(fn, *args, **kwargs)
 
+    async def _yahoo_history(self, asset: str, **kwargs):
+        """Daily bars for an asset canlidoviz does not carry."""
+        import yfinance as yf
+
+        ticker = yf.Ticker(resolve_fx_asset(asset).provider_symbol)
+        df = await self._run_sync(lambda: ticker.history(auto_adjust=False, **kwargs))
+        return df.dropna(subset=["Close"]) if df is not None and not df.empty else df
+
     async def get_asset_current(self, asset: str) -> DovizcomGuncelSonucu:
         """
         Get current rate/price for an asset.
-        Uses borsapy for most assets, legacy provider for WTI and fuel.
+        Uses borsapy for most assets, Yahoo for WTI, the legacy provider for fuel.
         """
         try:
             # Validate asset
@@ -140,6 +151,18 @@ class BorsapyFXProvider:
             if asset in self.FALLBACK_ASSETS:
                 logger.info(f"Using legacy provider for {asset}")
                 return await self._get_legacy_provider().get_asset_current(asset)
+
+            if asset in self.YAHOO_ASSETS:
+                df = await self._yahoo_history(asset, period="5d")
+                if df is None or df.empty:
+                    raise ValueError(f"Yahoo Finance returned no bars for {asset}")
+                return DovizcomGuncelSonucu(
+                    varlik_adi=asset,
+                    guncel_deger=float(df["Close"].iloc[-1]),
+                    son_guncelleme=df.index[-1].to_pydatetime().replace(tzinfo=None),
+                    birim=self._currency_of(asset),
+                    kategori="emtia",
+                )
 
             # Use borsapy for all other assets
             borsapy_asset = self._get_borsapy_asset(asset)
@@ -310,12 +333,18 @@ class BorsapyFXProvider:
                 logger.info(f"Using legacy provider for {asset} historical data")
                 return await self._get_legacy_provider().get_asset_archive(asset, start_date, end_date)
 
-            # Use borsapy history with date range
-            borsapy_asset = self._get_borsapy_asset(asset)
-            logger.info(f"Fetching {asset} historical data via borsapy ({start_date} to {end_date})")
+            if asset in self.YAHOO_ASSETS:
+                # Yahoo's `end` is exclusive; ours is inclusive.
+                df = await self._yahoo_history(
+                    asset, start=start_date, end=(end_dt + timedelta(days=1)).isoformat()
+                )
+            else:
+                # Use borsapy history with date range
+                borsapy_asset = self._get_borsapy_asset(asset)
+                logger.info(f"Fetching {asset} historical data via borsapy ({start_date} to {end_date})")
 
-            fx = await self._run_sync(bp.FX, borsapy_asset)
-            df = await self._run_sync(lambda: fx.history(start=start_date, end=end_date))
+                fx = await self._run_sync(bp.FX, borsapy_asset)
+                df = await self._run_sync(lambda: fx.history(start=start_date, end=end_date))
 
             if df is None or df.empty:
                 return DovizcomArsivSonucu(

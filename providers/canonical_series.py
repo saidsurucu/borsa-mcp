@@ -92,6 +92,28 @@ FX_ASSET_SPECS = {
     "XAG-USD":     FxAssetSpec("XAG-USD", "USD"),
     "XPD-USD":     FxAssetSpec("XPD-USD", "USD"),
     "XPT-USD":     FxAssetSpec("XPT-USD", "USD"),
+    # Front-month NYMEX future from Yahoo; canlidoviz does not carry WTI.
+    "WTI":         FxAssetSpec("CL=F", "USD", "last"),
+}
+
+# What people call these, for search_symbol: display name first, then other spellings.
+FX_ASSET_NAMES = {
+    "USD":         ("ABD Doları", "US Dollar", "dolar"),
+    "EUR":         ("Euro", "Avro"),
+    "GBP":         ("İngiliz Sterlini", "British Pound", "pound"),
+    "JPY":         ("Japon Yeni", "Japanese Yen"),
+    "CHF":         ("İsviçre Frangı", "Swiss Franc"),
+    "CAD":         ("Kanada Doları", "Canadian Dollar", "dolar"),
+    "AUD":         ("Avustralya Doları", "Australian Dollar", "dolar"),
+    "gram-altin":  ("Gram Altın", "Gold per gram"),
+    "gram-gumus":  ("Gram Gümüş", "Silver per gram", "gumus"),
+    "gram-platin": ("Gram Platin", "Platinum per gram"),
+    "ons-altin":   ("Ons Altın (TRY)", "Gold per ounce in lira", "ons"),
+    "BRENT":       ("Brent Petrol", "Brent crude oil"),
+    "WTI":         ("WTI Ham Petrol", "WTI crude oil"),
+    "XAG-USD":     ("Gümüş Ons (USD)", "Silver per ounce"),
+    "XPD-USD":     ("Paladyum Ons (USD)", "Palladium per ounce"),
+    "XPT-USD":     ("Platin Ons (USD)", "Platinum per ounce"),
 }
 
 # Names the old mapping used, kept working.

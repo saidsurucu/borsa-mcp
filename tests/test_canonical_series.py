@@ -134,8 +134,9 @@ def test_every_fx_asset_declares_its_price_basis():
     # canlidoviz's OHLC close is the satış/ask side of the Serbest Piyasa quote,
     # measured against the live page: close 6225.546 == BAYİ SATIŞ 6225.55, while
     # BAYİ ALIŞ 6224.70 appears nowhere in the OHLC.
-    for spec in FX_ASSET_SPECS.values():
-        assert spec.price_basis == "ask"
+    # WTI is the one asset canlidoviz does not carry; it is Yahoo's futures close.
+    for name, spec in FX_ASSET_SPECS.items():
+        assert spec.price_basis == ("last" if name == "WTI" else "ask"), name
 
 
 def test_an_unknown_fx_asset_raises_rather_than_defaulting_to_usd():

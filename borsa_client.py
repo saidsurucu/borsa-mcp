@@ -46,7 +46,6 @@ from models import (
     DovizcomGuncelSonucu,
     DovizcomDakikalikSonucu,
     DovizcomArsivSonucu,
-    EkonomikTakvimSonucu,
 )
 from models.tcmb_models import EnflasyonHesaplamaSonucu, TcmbEnflasyonSonucu
 
@@ -125,9 +124,6 @@ class BorsaApiClient:
         # Import BorsapyFXProvider for currency and commodities data (replaces DovizcomProvider)
         from providers.borsapy_fx_provider import BorsapyFXProvider
         self.dovizcom_provider = BorsapyFXProvider(self._http_client)
-        # Import BorsapyCalendarProvider for Turkish economic calendar data (replaces DovizcomCalendarProvider)
-        from providers.borsapy_calendar_provider import BorsapyCalendarProvider
-        self.dovizcom_calendar_provider = BorsapyCalendarProvider()
         # Import TcmbProvider for Turkish inflation data
         from providers.tcmb_provider import TcmbProvider
         self.tcmb_provider = TcmbProvider(self._http_client)
@@ -137,29 +133,33 @@ class BorsaApiClient:
         # Import WorldBankProvider for GDP growth data
         from providers.worldbank_provider import WorldBankProvider
         self.worldbank_provider = WorldBankProvider(self._http_client)
-        # Import BuffettAnalyzerProvider for value investing calculations
-        from providers.buffett_analyzer_provider import BuffettAnalyzerProvider
-        self.buffett_provider = BuffettAnalyzerProvider(
-            tahvil_provider=self.tahvil_provider,
-            tcmb_provider=self.tcmb_provider,
-            worldbank_provider=self.worldbank_provider,
-            yfinance_provider=self.yfinance_provider
-        )
-
         # Import İş Yatırım Provider for financial statements
         from providers.isyatirim_provider import IsYatirimProvider
         self.isyatirim_provider = IsYatirimProvider()
 
-        # Import FinancialRatiosProvider for financial ratio calculations
-        # Pass self (BorsaClient) so it uses İş Yatırım integration
+        # Ratios come from Yahoo's statements for both markets: they are the only ones
+        # with cash flow lines and quarters under names the calculations can rely on.
         from providers.financial_ratios_provider import FinancialRatiosProvider
         self.financial_ratios_provider = FinancialRatiosProvider(
-            data_provider=self  # Use BorsaClient which has İş Yatırım integration
+            self.yfinance_provider, tcmb_provider=self.tcmb_provider
+        )
+        from providers.buffett_analyzer_provider import BuffettAnalyzerProvider
+        self.buffett_provider = BuffettAnalyzerProvider(
+            self.financial_ratios_provider,
+            tahvil_provider=self.tahvil_provider,
+            tcmb_provider=self.tcmb_provider,
+            worldbank_provider=self.worldbank_provider,
         )
 
         # Import YFScreenProvider for US securities screening
         from providers.yfscreen_provider import YFScreenProvider
         self.yfscreen_provider = YFScreenProvider()
+        from providers.bist_screener import BistScreener
+        self.bist_screener = BistScreener()
+        from providers.bist_statements import BistStatements
+        self.bist_statements = BistStatements()
+        from providers.fund_screener import FundScreener
+        self.fund_screener = FundScreener()
 
     async def close(self):
         await self._http_client.aclose()
@@ -431,60 +431,6 @@ class BorsaApiClient:
         
     # ========== FINANCIAL STATEMENTS (İş Yatırım) ==========
 
-    async def get_bilanco(self, ticker_kodu: str, period_type: str, last_n: int = None) -> Dict[str, Any]:
-        """
-        Fetches balance sheet from borsapy (primary source).
-        Falls back to Yahoo Finance if borsapy fails.
-        """
-        result = await self.borsapy_provider.get_bilanco(ticker_kodu, period_type, last_n)
-
-        # If borsapy fails or returns no data, fallback to Yahoo Finance
-        if result.get("error") or len(result.get("tablo", [])) == 0:
-            logger.warning(f"borsapy bilanco failed for {ticker_kodu}, using Yahoo Finance fallback")
-            return await self.yfinance_provider.get_bilanco(ticker_kodu, period_type)
-
-        return result
-
-    async def get_kar_zarar(self, ticker_kodu: str, period_type: str, last_n: int = None) -> Dict[str, Any]:
-        """
-        Fetches income statement from borsapy (primary source).
-        Falls back to Yahoo Finance if borsapy fails.
-        """
-        result = await self.borsapy_provider.get_kar_zarar(ticker_kodu, period_type, last_n)
-
-        if result.get("error") or len(result.get("tablo", [])) == 0:
-            logger.warning(f"borsapy kar/zarar failed for {ticker_kodu}, using Yahoo Finance fallback")
-            return await self.yfinance_provider.get_kar_zarar(ticker_kodu, period_type)
-
-        return result
-
-    async def get_nakit_akisi(self, ticker_kodu: str, period_type: str, last_n: int = None) -> Dict[str, Any]:
-        """
-        Fetches cash flow statement from borsapy (primary source).
-        Falls back to Yahoo Finance if borsapy fails.
-        """
-        result = await self.borsapy_provider.get_nakit_akisi(ticker_kodu, period_type, last_n)
-
-        if result.get("error") or len(result.get("tablo", [])) == 0:
-            logger.warning(f"borsapy nakit akışı failed for {ticker_kodu}, using Yahoo Finance fallback")
-            return await self.yfinance_provider.get_nakit_akisi(ticker_kodu, period_type)
-
-        return result
-
-    # ========== YAHOO FINANCE (Backup) ==========
-
-    async def get_bilanco_yfinance(self, ticker_kodu: str, period_type: str) -> Dict[str, Any]:
-        """Delegates balance sheet fetching to YahooFinanceProvider."""
-        return await self.yfinance_provider.get_bilanco(ticker_kodu, period_type)
-
-    async def get_kar_zarar_yfinance(self, ticker_kodu: str, period_type: str) -> Dict[str, Any]:
-        """Delegates income statement fetching to YahooFinanceProvider."""
-        return await self.yfinance_provider.get_kar_zarar(ticker_kodu, period_type)
-
-    async def get_nakit_akisi_yfinance(self, ticker_kodu: str, period_type: str) -> Dict[str, Any]:
-        """Delegates cash flow statement fetching to YahooFinanceProvider."""
-        return await self.yfinance_provider.get_nakit_akisi(ticker_kodu, period_type)
-    
     async def get_analist_verileri_yfinance(self, ticker_kodu: str) -> Dict[str, Any]:
         """Delegates analyst data fetching to BorsapyProvider for BIST stocks."""
         return await self.borsapy_provider.get_analist_verileri(ticker_kodu)
@@ -909,19 +855,6 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
         """Get historical OHLC archive data via borsapy."""
         return await self.dovizcom_provider.get_asset_archive(asset, start_date, end_date)
 
-    # --- Economic Calendar Provider Methods (borsapy - replaces Dovizcom) ---
-    async def get_economic_calendar(
-        self,
-        start_date: str,
-        end_date: str,
-        high_importance_only: bool = True,
-        country_filter: Optional[str] = None
-    ) -> "EkonomikTakvimSonucu":
-        """Get economic calendar events via borsapy (TR, US, EU, DE, GB, JP, CN)."""
-        return await self.dovizcom_calendar_provider.get_economic_calendar(
-            start_date, end_date, high_importance_only, country_filter
-        )
-    
     # --- TCMB Provider Methods ---
     async def get_turkiye_enflasyon(
         self,
@@ -952,107 +885,6 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
     async def get_tahvil_faizleri(self) -> Dict[str, Any]:
         """Get Turkish government bond yields from Doviz.com."""
         return await self.tahvil_provider.get_tahvil_faizleri()
-    
-    # --- Buffett Analysis Methods ---
-    async def calculate_owner_earnings(
-        self,
-        net_income: float,
-        depreciation: float,
-        capex: float,
-        working_capital_change: float
-    ) -> Dict[str, Any]:
-        """Calculate Owner Earnings using Buffett's formula."""
-        return self.buffett_provider.calculate_owner_earnings(
-            net_income, depreciation, capex, working_capital_change
-        )
-    
-    async def calculate_oe_yield(
-        self,
-        owner_earnings: float,
-        market_cap: float,
-        is_quarterly: bool = True
-    ) -> Dict[str, Any]:
-        """Calculate OE Yield (Owner Earnings Yield)."""
-        return self.buffett_provider.calculate_oe_yield(
-            owner_earnings, market_cap, is_quarterly
-        )
-    
-    async def calculate_dcf_fisher(
-        self,
-        ticker_kodu: str,
-        owner_earnings_quarterly: float,
-        nominal_rate: Optional[float] = None,
-        expected_inflation: Optional[float] = None,
-        growth_rate_real: Optional[float] = None,
-        terminal_growth_real: Optional[float] = None,
-        risk_premium: float = 0.10,
-        forecast_years: int = 5
-    ) -> Dict[str, Any]:
-        """Calculate DCF with Fisher Effect using dynamic parameters."""
-        return await self.buffett_provider.calculate_dcf_fisher(
-            ticker_kodu, owner_earnings_quarterly,
-            nominal_rate, expected_inflation,
-            growth_rate_real, terminal_growth_real,
-            risk_premium, forecast_years
-        )
-    
-    async def calculate_safety_margin(
-        self,
-        intrinsic_value_total: float,
-        current_price: float,
-        shares_outstanding: float,
-        moat_strength: str = "GÜÇLÜ"
-    ) -> Dict[str, Any]:
-        """Calculate Safety Margin (Margin of Safety)."""
-        return self.buffett_provider.calculate_safety_margin(
-            intrinsic_value_total, current_price,
-            shares_outstanding, moat_strength
-        )
-
-    async def calculate_buffett_value_analysis(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate complete Buffett value analysis (4 metrics: OE, OE Yield, DCF, Safety Margin)."""
-        return await self.buffett_provider.calculate_buffett_value_analysis(ticker_kodu)
-
-    # --- Financial Ratios Methods ---
-    async def calculate_roe(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Return on Equity (ROE)."""
-        return await self.financial_ratios_provider.calculate_roe(ticker_kodu)
-
-    async def calculate_roic(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Return on Invested Capital (ROIC)."""
-        return await self.financial_ratios_provider.calculate_roic(ticker_kodu)
-
-    async def calculate_debt_ratios(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate debt and leverage ratios."""
-        return await self.financial_ratios_provider.calculate_debt_ratios(ticker_kodu)
-
-    async def calculate_fcf_margin(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Free Cash Flow Margin."""
-        return await self.financial_ratios_provider.calculate_fcf_margin(ticker_kodu)
-
-    async def calculate_earnings_quality(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate earnings quality metrics."""
-        return await self.financial_ratios_provider.calculate_earnings_quality(ticker_kodu)
-
-    async def calculate_altman_z_score(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Altman Z-Score for bankruptcy prediction."""
-        return await self.financial_ratios_provider.calculate_altman_z_score(ticker_kodu)
-
-    async def calculate_real_growth(self, ticker_kodu: str, growth_metric: str = 'revenue') -> Dict[str, Any]:
-        """Calculate Real Growth Rate (inflation-adjusted)."""
-        return await self.financial_ratios_provider.calculate_real_growth(ticker_kodu, growth_metric)
-
-    async def calculate_comprehensive_analysis(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate comprehensive financial analysis (11 metrics in 4 categories)."""
-        return await self.financial_ratios_provider.calculate_comprehensive_analysis(ticker_kodu)
-
-    async def calculate_core_financial_health(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Core Financial Health Analysis (5 metrics in 1 call)."""
-        return await self.financial_ratios_provider.calculate_core_financial_health(ticker_kodu)
-
-    async def calculate_advanced_metrics(self, ticker_kodu: str) -> Dict[str, Any]:
-        """Calculate Advanced Financial Metrics (2 metrics in 1 call)."""
-        return await self.financial_ratios_provider.calculate_advanced_metrics(ticker_kodu)
 
     # ============================================================================
     # MULTI-TICKER DELEGATION METHODS (Phase 1: BIST via borsapy)
@@ -1077,47 +909,6 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
     # ============================================================================
     # MULTI-TICKER DELEGATION METHODS (Phase 2: İş Yatırım Financial Statements)
     # ============================================================================
-
-    async def get_bilanco_multi(self, ticker_kodlari: List[str], period_type: str) -> Dict[str, Any]:
-        """Multi-ticker balance sheet via borsapy with parallel execution."""
-        return await self._financial_statement_multi(
-            ticker_kodlari, period_type, self.borsapy_provider.get_bilanco
-        )
-
-    async def get_kar_zarar_multi(self, ticker_kodlari: List[str], period_type: str) -> Dict[str, Any]:
-        """Multi-ticker income statement via borsapy with parallel execution."""
-        return await self._financial_statement_multi(
-            ticker_kodlari, period_type, self.borsapy_provider.get_kar_zarar
-        )
-
-    async def get_nakit_akisi_multi(self, ticker_kodlari: List[str], period_type: str) -> Dict[str, Any]:
-        """Multi-ticker cash flow statement via borsapy with parallel execution."""
-        return await self._financial_statement_multi(
-            ticker_kodlari, period_type, self.borsapy_provider.get_nakit_akisi
-        )
-
-    async def _financial_statement_multi(
-        self, ticker_kodlari: List[str], period_type: str, fetch_fn
-    ) -> Dict[str, Any]:
-        """Generic multi-ticker financial statement fetcher with parallel execution."""
-        import asyncio
-        tasks = [fetch_fn(t, period_type) for t in ticker_kodlari]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        data, warnings = [], []
-        for ticker, result in zip(ticker_kodlari, results):
-            if isinstance(result, Exception):
-                warnings.append(f"{ticker}: {str(result)}")
-            elif result.get("error"):
-                warnings.append(f"{ticker}: {result['error']}")
-            else:
-                data.append({"ticker": ticker, **result})
-        return {
-            "tickers": ticker_kodlari,
-            "data": data,
-            "successful_count": len(data),
-            "failed_count": len(warnings),
-            "warnings": warnings
-        }
 
     # ============================================================================
     # İŞ YATIRIM FINANCIAL RATIOS METHODS
@@ -1585,312 +1376,11 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
     # US STOCK FINANCIAL STATEMENT METHODS
     # ============================================================================
 
-    async def get_us_balance_sheet(self, ticker: str, period_type: str = "annual") -> Dict[str, Any]:
-        """Get US stock balance sheet from Yahoo Finance."""
-        result = await self.yfinance_provider.get_bilanco(ticker, period_type, market="US")
-        if result.get("error"):
-            return {"error_message": result.get("error"), "ticker": ticker, "period_type": period_type}
-        result["ticker"] = ticker
-        result["period_type"] = period_type
-        return result
-
-    async def get_us_income_statement(self, ticker: str, period_type: str = "annual") -> Dict[str, Any]:
-        """Get US stock income statement from Yahoo Finance."""
-        result = await self.yfinance_provider.get_kar_zarar(ticker, period_type, market="US")
-        if result.get("error"):
-            return {"error_message": result.get("error"), "ticker": ticker, "period_type": period_type}
-        result["ticker"] = ticker
-        result["period_type"] = period_type
-        return result
-
-    async def get_us_cash_flow(self, ticker: str, period_type: str = "annual") -> Dict[str, Any]:
-        """Get US stock cash flow statement from Yahoo Finance."""
-        result = await self.yfinance_provider.get_nakit_akisi(ticker, period_type, market="US")
-        if result.get("error"):
-            return {"error_message": result.get("error"), "ticker": ticker, "period_type": period_type}
-        result["ticker"] = ticker
-        result["period_type"] = period_type
-        return result
-
     # ============================================================================
     # US STOCK FINANCIAL STATEMENT MULTI-TICKER METHODS
     # ============================================================================
 
-    async def get_us_balance_sheet_multi(self, tickers: List[str], period_type: str = "annual") -> Dict[str, Any]:
-        """Get balance sheet for multiple US stocks in parallel."""
-        import asyncio
-        import datetime
-
-        if not tickers:
-            return {"error": "No tickers provided"}
-        if len(tickers) > 10:
-            return {"error": "Maximum 10 tickers allowed per request"}
-
-        tasks = [self.get_us_balance_sheet(t, period_type) for t in tickers]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        successful = []
-        failed = []
-        warnings = []
-        data = []
-
-        for ticker, result in zip(tickers, results):
-            if isinstance(result, Exception):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {str(result)}")
-            elif result.get("error_message"):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {result['error_message']}")
-            else:
-                successful.append(ticker)
-                data.append({"ticker": ticker, **result})
-
-        return {
-            "tickers": tickers,
-            "data": data,
-            "successful_count": len(successful),
-            "failed_count": len(failed),
-            "warnings": warnings,
-            "query_timestamp": datetime.datetime.now()
-        }
-
-    async def get_us_income_statement_multi(self, tickers: List[str], period_type: str = "annual") -> Dict[str, Any]:
-        """Get income statement for multiple US stocks in parallel."""
-        import asyncio
-        import datetime
-
-        if not tickers:
-            return {"error": "No tickers provided"}
-        if len(tickers) > 10:
-            return {"error": "Maximum 10 tickers allowed per request"}
-
-        tasks = [self.get_us_income_statement(t, period_type) for t in tickers]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        successful = []
-        failed = []
-        warnings = []
-        data = []
-
-        for ticker, result in zip(tickers, results):
-            if isinstance(result, Exception):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {str(result)}")
-            elif result.get("error_message"):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {result['error_message']}")
-            else:
-                successful.append(ticker)
-                data.append({"ticker": ticker, **result})
-
-        return {
-            "tickers": tickers,
-            "data": data,
-            "successful_count": len(successful),
-            "failed_count": len(failed),
-            "warnings": warnings,
-            "query_timestamp": datetime.datetime.now()
-        }
-
-    async def get_us_cash_flow_multi(self, tickers: List[str], period_type: str = "annual") -> Dict[str, Any]:
-        """Get cash flow statement for multiple US stocks in parallel."""
-        import asyncio
-        import datetime
-
-        if not tickers:
-            return {"error": "No tickers provided"}
-        if len(tickers) > 10:
-            return {"error": "Maximum 10 tickers allowed per request"}
-
-        tasks = [self.get_us_cash_flow(t, period_type) for t in tickers]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        successful = []
-        failed = []
-        warnings = []
-        data = []
-
-        for ticker, result in zip(tickers, results):
-            if isinstance(result, Exception):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {str(result)}")
-            elif result.get("error_message"):
-                failed.append(ticker)
-                warnings.append(f"{ticker}: {result['error_message']}")
-            else:
-                successful.append(ticker)
-                data.append({"ticker": ticker, **result})
-
-        return {
-            "tickers": tickers,
-            "data": data,
-            "successful_count": len(successful),
-            "failed_count": len(failed),
-            "warnings": warnings,
-            "query_timestamp": datetime.datetime.now()
-        }
-
     # ======================= US STOCK FINANCIAL ANALYSIS METHODS =======================
-
-    async def calculate_us_buffett_analysis(self, ticker: str) -> Dict[str, Any]:
-        """
-        Calculate complete Warren Buffett value investing analysis for US stocks.
-
-        Includes 4 key metrics:
-        1. Owner Earnings - Real cash flow available to owners
-        2. OE Yield - Cash return percentage (>10% target)
-        3. DCF Fisher - Inflation-adjusted intrinsic value
-        4. Safety Margin - Moat-adjusted buy threshold
-
-        Uses US-specific macro data:
-        - Nominal Rate: Yahoo Finance ^TNX (US 10Y Treasury)
-        - Inflation: US Fed target (2.5%)
-        - Growth: Yahoo Finance analyst data + World Bank US GDP
-
-        Args:
-            ticker: US stock ticker (e.g., 'AAPL', 'MSFT', 'GOOGL')
-
-        Returns:
-            Dict with BuffettValueAnalysis structure including buffett_score and insights
-        """
-        result = await self.buffett_provider.calculate_buffett_value_analysis(
-            ticker_kodu=ticker,
-            market="US"
-        )
-
-        if result.get('error'):
-            return {"error_message": result.get('error'), **result}
-
-        return result
-
-    async def calculate_us_advanced_metrics(self, ticker: str) -> Dict[str, Any]:
-        """
-        Calculate Advanced Financial Metrics for US stocks.
-
-        Consolidates 2 key metrics in 1 call:
-        1. Altman Z-Score - Bankruptcy risk prediction
-           - Z > 2.99: Safe Zone (low risk)
-           - 1.81 < Z < 2.99: Grey Zone (moderate risk)
-           - Z < 1.81: Distress Zone (high risk)
-        2. Real Growth - Inflation-adjusted growth (Fisher equation)
-           - Revenue real growth
-           - Earnings real growth
-
-        Args:
-            ticker: US stock ticker (e.g., 'AAPL', 'MSFT', 'GOOGL')
-
-        Returns:
-            Dict with Altman Z-Score, Real Growth metrics, and assessments
-        """
-        result = await self.financial_ratios_provider.calculate_advanced_metrics(
-            ticker_kodu=ticker,
-            market="US"
-        )
-
-        if result.get('error'):
-            return {"error_message": result.get('error'), **result}
-
-        return result
-
-    async def calculate_us_core_health(self, ticker: str) -> Dict[str, Any]:
-        """
-        Calculate Core Financial Health Analysis for US stocks.
-
-        Consolidates 5 key metrics in 1 call:
-        1. ROE - Return on Equity (profitability metric, >15% excellent)
-        2. ROIC - Return on Invested Capital (capital efficiency, >15% excellent)
-        3. Debt Ratios - 4 debt metrics (D/E, D/A, Interest Coverage, Debt Service)
-        4. FCF Margin - Free Cash Flow margin (cash generation, >10% excellent)
-        5. Earnings Quality - CF/NI ratio, accruals, working capital impact
-
-        Returns overall health score: STRONG | GOOD | AVERAGE | WEAK
-
-        Args:
-            ticker: US stock ticker (e.g., 'AAPL', 'MSFT', 'GOOGL')
-
-        Returns:
-            Dict with CoreFinancialHealthAnalysis structure including health_score and insights
-        """
-        result = await self.financial_ratios_provider.calculate_core_financial_health(
-            ticker_kodu=ticker,
-            market="US"
-        )
-
-        if result.get('error'):
-            return {"error_message": result.get('error'), **result}
-
-        return result
-
-    async def calculate_us_comprehensive(self, ticker: str) -> Dict[str, Any]:
-        """
-        Calculate Comprehensive Financial Analysis for US stocks.
-
-        Includes 11 metrics in 4 categories:
-
-        1. LIQUIDITY METRICS (5):
-           - Current Ratio: Current Assets / Current Liabilities
-           - Quick Ratio: (Current Assets - Inventory) / Current Liabilities
-           - OCF Ratio: Operating Cash Flow / Current Liabilities
-           - Cash Conversion Cycle: DSO + DIO - DPO (days)
-           - Debt/EBITDA: Total Debt / EBITDA (healthy <3.0)
-
-        2. PROFITABILITY MARGINS (3):
-           - Gross Margin: Gross Profit / Revenue × 100
-           - Operating Margin: Operating Income / Revenue × 100
-           - Net Profit Margin: Net Income / Revenue × 100
-
-        3. VALUATION METRICS (2):
-           - EV/EBITDA: Enterprise Value / EBITDA
-           - Graham Number: √(22.5 × EPS × BVPS)
-
-        4. COMPOSITE SCORES (2):
-           - Piotroski F-Score: 0-9 score (simplified)
-           - Magic Formula: Earnings Yield + ROIC ranking
-
-        Args:
-            ticker: US stock ticker (e.g., 'AAPL', 'MSFT', 'GOOGL')
-
-        Returns:
-            Dict with ComprehensiveFinancialAnalysis structure
-        """
-        result = await self.financial_ratios_provider.calculate_comprehensive_analysis(
-            ticker_kodu=ticker,
-            market="US"
-        )
-
-        if result.get('error'):
-            return {"error_message": result.get('error'), **result}
-
-        return result
-
-    async def get_us_sector_comparison(self, tickers: List[str]) -> Dict[str, Any]:
-        """
-        Compare US stocks across sectors with comprehensive metrics.
-
-        Provides sector-level analysis and comparison including:
-        - Per-company metrics: P/E, P/B, ROE, debt ratio, profit margin, yearly return, volatility
-        - Sector averages: Average P/E, P/B, ROE, debt, margins, returns, volatility
-        - Best performing sector (highest average return)
-        - Lowest risk sector (lowest average volatility)
-        - Largest sector by market cap
-
-        Args:
-            tickers: List of US stock tickers (e.g., ['AAPL', 'MSFT', 'GOOGL', 'AMZN'])
-
-        Returns:
-            Dict with company data, sector summaries, and overall market stats
-        """
-        # Use run_in_executor for synchronous Yahoo Finance call
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
-            lambda: self.yfinance_provider.get_sektor_karsilastirmasi(tickers, market="US")
-        )
-
-        if result.get('error'):
-            return {"error_message": result.get('error'), **result}
-
-        return result
 
     async def search_us_indices(self, query: str) -> Dict[str, Any]:
         """
@@ -1971,57 +1461,3 @@ Detaylı mevzuat için SPK resmi web sitesini ziyaret edin.
             limit=limit,
             offset=offset
         )
-
-    async def get_us_screener_presets(self) -> Dict[str, Any]:
-        """Get list of available preset screens."""
-        presets = self.yfscreen_provider.get_preset_list()
-        return {
-            "presets": presets,
-            "total_presets": len(presets)
-        }
-
-    async def get_us_screener_filter_docs(self) -> Dict[str, Any]:
-        """Get documentation for available screener filters."""
-        return self.yfscreen_provider.get_filter_documentation()
-
-    # ============================================================================
-    # BIST STOCK SCREENER METHODS
-    # ============================================================================
-
-    async def screen_bist_stocks(
-        self,
-        preset: Optional[str] = None,
-        custom_filters: Optional[Dict[str, Any]] = None,
-        limit: int = 50,
-        offset: int = 0
-    ) -> Dict[str, Any]:
-        """
-        Screen BIST stocks using borsapy Screener.
-
-        Args:
-            preset: Preset screen name (high_dividend, low_pe, etc.)
-            custom_filters: Custom filter dict with field names and min/max values
-            limit: Maximum results to return
-            offset: Pagination offset
-
-        Returns:
-            Screening results with metadata.
-        """
-        return await self.borsapy_provider.screen_stocks(
-            preset=preset,
-            custom_filters=custom_filters,
-            limit=limit,
-            offset=offset
-        )
-
-    async def get_bist_screener_presets(self) -> Dict[str, Any]:
-        """Get list of available BIST preset screens."""
-        presets = self.borsapy_provider.get_preset_list()
-        return {
-            "presets": presets,
-            "total_presets": len(presets)
-        }
-
-    async def get_bist_screener_filter_docs(self) -> Dict[str, Any]:
-        """Get documentation for available BIST screener filters."""
-        return self.borsapy_provider.get_filter_documentation()

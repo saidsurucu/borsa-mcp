@@ -37,7 +37,7 @@ def test_the_fx_quote_is_called_last_not_sell():
 
     async def current(sym):
         return SimpleNamespace(
-            guncel_deger=6225.546, varlik_adi=sym, degisim=0.1, degisim_yuzde=0.2,
+            guncel_deger=6225.546, birim="TRY", varlik_adi=sym, degisim=0.1, degisim_yuzde=0.2,
             son_guncelleme=datetime(2026, 7, 11, 3, 0),
         )
 
@@ -60,7 +60,7 @@ def test_a_stale_fx_quote_says_so():
 
     async def current(sym):
         return SimpleNamespace(
-            guncel_deger=47.04, varlik_adi=sym, degisim=None, degisim_yuzde=None,
+            guncel_deger=47.04, birim="TRY", varlik_adi=sym, degisim=None, degisim_yuzde=None,
             son_guncelleme=datetime.now() - timedelta(days=3),
         )
 
@@ -78,7 +78,7 @@ def test_a_fresh_fx_quote_is_not_flagged():
 
     async def current(sym):
         return SimpleNamespace(
-            guncel_deger=47.04, varlik_adi=sym, degisim=None, degisim_yuzde=None,
+            guncel_deger=47.04, birim="TRY", varlik_adi=sym, degisim=None, degisim_yuzde=None,
             son_guncelleme=datetime.now(),
         )
 
